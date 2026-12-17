@@ -95,6 +95,9 @@ static unsigned __cdecl crc_fast(unsigned a, unsigned b)
     return c;
 }
 
+#if defined(__clang__)
+__attribute__((target("sse4.1")))                                     // MSVC allows the intrinsic anywhere; clang wants it declared (guarded by g_sse41)
+#endif
 static double __cdecl floor_fast(double x)
 {
     unsigned long long bits; memcpy(&bits, &x, 8);

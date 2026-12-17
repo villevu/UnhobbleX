@@ -2,7 +2,7 @@
 
 <p align="center"><img src="https://img.shields.io/badge/licence-MIT-2ea043?style=flat-square&labelColor=1f2328" alt="Licence: MIT"> <img src="https://img.shields.io/badge/platform-Windows-2ea043?style=flat-square&labelColor=1f2328" alt="Platform: Windows"> <img src="https://img.shields.io/badge/physics-CPU%20only-2ea043?style=flat-square&labelColor=1f2328" alt="Physics: CPU only"></p>
 
-<p align="center"><a href="#install">Install</a> · <a href="#supported-games">Supported games</a> · <a href="#modes-and-controls">Modes and controls</a> · <a href="#faq">FAQ</a> · <a href="#troubleshooting">Troubleshooting</a></p>
+<p align="center"><a href="#install">Install</a> · <a href="#linux-steam-proton">Linux</a> · <a href="#supported-games">Supported games</a> · <a href="#modes-and-controls">Modes and controls</a> · <a href="#faq">FAQ</a> · <a href="#troubleshooting">Troubleshooting</a></p>
 
 <p align="center"><img src="assets/readme/results.webp" width="100%" alt="Frame rates at the same moment of the same scene, Original PhysX against UnhobbleX. Metro: Last Light 16 against 245 fps (NVIDIA GPU PhysX 228). Metro 2033 15 against 133. Mafia II Classic 16 against 60 (UnhobbleX+ 90). Borderlands 2 37 against 73 (UnhobbleX+ 111). Cryostasis 11 against 125 (UnhobbleX+ 145)."></p>
 
@@ -28,6 +28,37 @@ UnhobbleX needs Windows, .NET Framework 4.x and Windows PowerShell. So far I've 
 **Just installed the game?** You may need to start it once so it writes its settings, close it, then press **Rescan Games**. If the panel can't read the effects setting, check it in the game. Borderlands 2 needs PhysX Effects on Medium or High, Metro needs Advanced PhysX on, Mafia II needs APEX PhysX on Medium or High, and the Arkham games need PhysX on Normal or High.
 
 **Borderlands 2's PhysX option greyed out?** The game locks it when PhysX runs on the CPU, on any graphics card. The panel should set it for you when you set the game up or press **Turn effects on**, with the game closed. By hand: in `Documents\My Games\Borderlands 2\WillowGame\Config\WillowEngine.ini`, set `PhysXLevel=2` (High; 1 is Medium). On an NVIDIA card you can also switch the PhysX processor to the GPU for a moment, change the option in the game, then switch back to CPU.
+
+## Linux (Steam Proton)
+
+The games run under Proton as usual and load the same Windows PhysX loader. The control panel runs natively on Linux instead: the Windows panel can't do its job inside a Proton prefix, where it has no administrator rights and can't run the Windows tools setup uses. The Linux panel is in `tools/linux` and has the same Games and Live monitor pages; the keyboard shortcut editor, test scenes, benchmarks and the mini-game are Windows-only for now.
+
+1. Install GTK 4, libadwaita and msitools (Ubuntu and Debian: `sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 msitools`). msitools unpacks the PhysX copy for the games that need one; nothing is installed into the prefix.
+2. Get this repository, then put the `UnhobbleX-files` folder from the Windows ZIP next to `tools/linux/unhobblex` (or point `UNHOBBLEX_FILES` at it). It holds the loader the games load. You can build the loader yourself instead, see [DEVELOPMENT.md](DEVELOPMENT.md).
+3. Close your games and run `tools/linux/unhobblex`. Steam libraries and their Proton prefixes are found automatically, and so are Heroic (GOG, Epic) and Lutris installs. Set games up from the Games page as on Windows.
+4. Start each game from Steam as usual. The Live monitor connects to the running game through `/dev/shm`, so modes, threads and the overlay can be switched from the panel while you play.
+
+`tools/linux/unhobblex --help` lists the command-line options (`--list`, `--plan`, `--install`, `--remove` and more) for doing the same without the window.
+
+**Things that differ on Linux:**
+
+- Borderlands 2 and Metro: Last Light also come as native Linux builds, which UnhobbleX can't speed up. Choose a Proton version in the game's Steam **Properties → Compatibility** so Steam installs the Windows build.
+- Mirror's Edge uses the PhysX that Steam installs into its prefix on the first start. Start the game once, to the main menu, before you set it up.
+- Some games stop drawing while another window has the focus, so to compare modes in the same spot, use F5 / F6 in the game rather than the panel.
+- Under Proton the loader also keeps its live block as a file in `/dev/shm/UnhobbleX`, which the game removes when it closes. An environment variable `PXPAR_NO_SHM=1` in the game's launch options turns that off (the Live monitor then can't connect).
+
+**Tested on Linux** (Ubuntu 26.10, Proton Experimental with DXVK, an 8-core / 16-thread CPU, PhysX on the CPU, every game set up from the Linux panel):
+
+| Game | Result |
+| --- | --- |
+| Batman: Arkham Asylum GOTY | Works (Direct3D 9). Original PhysX around 10-12 fps in the heaviest scene tested, UnhobbleX capped at 62. |
+| Batman: Arkham City GOTY | Works (Direct3D 11). Heavy smoke steps: 27-32 ms of physics work done in about 2.3 ms. |
+| Metro 2033 | Works (Direct3D 11). Light physics in the levels tested, 150-200 fps. |
+| Metro: Last Light | Works (Direct3D 11). About 19 fps in Original PhysX against 120-135 fps in UnhobbleX in the same spot. |
+| Mafia II Classic | Works (Direct3D 9). Held at 40-50 fps by rendering, not physics, on the test system. |
+| Borderlands 2 | Works (Direct3D 9), including the UnhobbleX+ effects. |
+| Mirror's Edge | Works in UnhobbleX and UnhobbleX+ (Direct3D 9). UnhobbleX Max not tested yet. |
+| Cryostasis Tech Demo (Lutris) | Works (Direct3D 11). Heavy water steps: 28-34 ms of physics work done in about 3-4 ms. |
 
 ## Supported games
 

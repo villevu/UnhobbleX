@@ -1012,11 +1012,11 @@ static int run_force(const unsigned char* fl, Parts* parts, Nbr* nbr)
     int threads = g_ctl->threads; if (threads > DY_MAXW) threads = DY_MAXW;
     int helpers = threads - 1; ensure_pool(helpers); if (helpers > g_nw) helpers = g_nw;
     g_fl = fl; g_pdata = parts->data;
-    { float k1, k2;
+    { float fk1, fk2;                                        // not k1/k2: clang reads those as AVX-512 mask registers inside __asm
       __asm { mov ecx, fl
               fld dword ptr [ecx+48h]
               fmul dword ptr [ecx+5Ch]
-              fstp k1
+              fstp fk1
               cmp g_57, 0
               jne k2_57
               fld dword ptr [ecx+4Ch]
@@ -1028,8 +1028,8 @@ static int run_force(const unsigned char* fl, Parts* parts, Nbr* nbr)
               fmul dword ptr [ecx+5Ch]
               fmul dword ptr [ecx+4Ch]
         k2done:
-              fstp k2 }
-      g_K1 = k1; g_K2 = k2; }
+              fstp fk2 }
+      g_K1 = fk1; g_K2 = fk2; }
     if (!fused) phase(ph_fpre, helpers, 5, g_m);
     phase(ph_force, helpers, 6, g_m);
     return 1;

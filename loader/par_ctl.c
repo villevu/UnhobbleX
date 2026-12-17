@@ -45,10 +45,33 @@ static LONGLONG g_freq, g_t0;               // shared clock epoch of the frame r
 static ParCtl g_local;                     // fallback if the named mapping cannot be created
 ParCtl* g_ctl = &g_local;
 
+// Under Wine (Proton) the block is also a file, Z:\dev\shm\UnhobbleX\PhysXParCtl_<pid>, so the native Linux panel (tools/linux) can map the same memory: a Linux
+// program cannot open a Windows named mapping.  The mapping keeps its name, so a Windows panel inside the same prefix still finds it.  The file goes away when the game ends
+// (delete on close; wineserver closes the handle even after a crash).  PXPAR_NO_SHM=1 keeps the old memory-only block.  On Windows nothing changes.
+static HANDLE par_ctl_wine_file(const char* name)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    char value[8];
+    if (!nt || !GetProcAddress(nt, "wine_get_version")) return INVALID_HANDLE_VALUE;
+    if (GetEnvironmentVariableA("PXPAR_NO_SHM", value, sizeof(value)) && value[0] == '1') return INVALID_HANDLE_VALUE;
+    if (GetFileAttributesA("Z:\\dev\\shm") == INVALID_FILE_ATTRIBUTES) return INVALID_HANDLE_VALUE;
+    CreateDirectoryA("Z:\\dev\\shm\\UnhobbleX", NULL);
+    char path[MAX_PATH]; snprintf(path, sizeof(path), "Z:\\dev\\shm\\UnhobbleX\\%s", name);
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (f == INVALID_HANDLE_VALUE) { logf_("par: could not create %s (error %lu) - the Linux panel cannot connect", path, GetLastError()); return f; }
+    LARGE_INTEGER size; size.QuadPart = PARCTL_SIZE;
+    if (!SetFilePointerEx(f, size, NULL, FILE_BEGIN) || !SetEndOfFile(f)) { CloseHandle(f); return INVALID_HANDLE_VALUE; }
+    logf_("par: control block shared with Linux as /dev/shm/UnhobbleX/%s", name);
+    return f;
+}
+
 void par_ctl_init(int enabled, int threads, int log_stats, const char* dir)
 {
     char name[64]; snprintf(name, sizeof(name), "PhysXParCtl_%lu", GetCurrentProcessId());
-    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, PARCTL_SIZE, name);
+    HANDLE file = par_ctl_wine_file(name);
+    HANDLE h = CreateFileMappingA(file, NULL, PAGE_READWRITE, 0, PARCTL_SIZE, name);
+    if (!h && file != INVALID_HANDLE_VALUE) { CloseHandle(file); h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, PARCTL_SIZE, name); }
     ParCtl* c = h ? (ParCtl*)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, PARCTL_SIZE) : NULL;
     if (!c) { logf_("par: could not create control block %s (error %lu) - live control unavailable", name, GetLastError()); c = &g_local; }
     memset(c, 0, sizeof(ParCtl));

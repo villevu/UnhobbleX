@@ -220,6 +220,10 @@ static unsigned run_one(void* cloth, unsigned particle, unsigned value, unsigned
         mov eax, pr
         push eax
         call f
+#ifdef __clang__
+        ; clang keeps values in registers an __asm block does not name; the call may change edx
+        xor edx, edx
+#endif
         mov eax, [esp - STATE_RESIDUE]
         mov res, eax
     }
@@ -478,6 +482,10 @@ static void run_range(CTask* t)
             mov eax, pr
             push eax
             call f
+#ifdef __clang__
+            ; clang keeps values in registers an __asm block does not name; the call may change edx
+            xor edx, edx
+#endif
             mov eax, [esp - STATE_RESIDUE]
             mov got, eax
         }
@@ -1052,6 +1060,10 @@ static void city_integrate(unsigned char* cloth, float dt)                 // co
         fstp dword ptr [esp]
         mov eax, cloth
         call fn
+#ifdef __clang__
+        ; clang keeps values in registers an __asm block does not name; the call may change edx
+        xor edx, edx
+#endif
     }
 }
 // PhysX serializes stepping and destruction of a given system. The lock

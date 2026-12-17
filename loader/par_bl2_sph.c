@@ -89,6 +89,12 @@ static void run_cell(const QCell* c)
         push dword ptr [a + 4]
         push dword ptr [a]
         call fn
+#ifdef __clang__
+        ; clang keeps values in registers an __asm block does not name; the call may change eax, ecx, edx
+        xor eax, eax
+        xor ecx, ecx
+        xor edx, edx
+#endif
     }
 }
 

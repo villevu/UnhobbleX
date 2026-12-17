@@ -240,3 +240,20 @@ playground/standalone/zerog_physics.inl
 playground/standalone/zerog_test.inl
 # Shared loader headers and licences.
 assets/licenses/Jolt.LICENSE.txt
+# Linux: the loader's cross-build and the native panel for games under Proton.
+loader/build.sh
+tools/linux/.gitignore
+tools/linux/unhobblex
+tools/linux/unhobblex_linux/app.py
+tools/linux/unhobblex_linux/extras.py
+tools/linux/unhobblex_linux/__init__.py
+tools/linux/unhobblex_linux/installer.py
+tools/linux/unhobblex_linux/livemon.py
+tools/linux/unhobblex_linux/mafia2profile.py
+tools/linux/unhobblex_linux/__main__.py
+tools/linux/unhobblex_linux/monitor.py
+tools/linux/unhobblex_linux/paths.py
+tools/linux/unhobblex_linux/prefix.py
+tools/linux/unhobblex_linux/shortcuts.py
+tools/linux/unhobblex_linux/steam.py
+tools/linux/unhobblex_linux/window.py

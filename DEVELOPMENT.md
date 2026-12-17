@@ -18,17 +18,22 @@ For a noninteractive build use `BuildAll.bat --no-pause`. It builds the loader f
 
 No NVIDIA SDK or game binaries are needed to build the public application. The SDK-based simulator and game integration harnesses used during research are not included in this minimal export. Their absence means the public checks below do not certify every physics path.
 
+### Building the loader on Linux
+
+`loader/build.sh` cross-builds the same `PhysXLoader.dll` from the same sources and switches as `build.bat`, with clang-cl, lld-link and llvm-rc (LLVM 18 or newer) and Microsoft's CRT and Windows SDK laid out by [xwin](https://github.com/Jake-Shadle/xwin) (`xwin --accept-license --arch x86 splat --copy --output ~/.xwin`; `XWIN` overrides the location). `build.sh 0.0.1` sets the version resource as `tools/release.py` does. Release builds stay on Visual Studio: the clang build has been tested in games under Proton, but its physics hasn't been compared with the MSVC build's serial-reference results. Where clang needs different source, the change is guarded by `__clang__` (for example, clang treats only the registers an `__asm` block names as changed, so the blocks that call into PhysX clear the call-clobbered registers after the call), so MSVC compiles exactly what it did before.
+
 ## Source layout
 
 | Path | Purpose |
 | --- | --- |
 | `loader/` | Native loader, core-specific hooks, scheduling, effects bridges, telemetry and overlay. |
 | `tools/UnhobbleX/` | Panel, game discovery/setup, mode logic, scenes and benchmarks. |
+| `tools/linux/` | Native Linux panel for Proton games (Python 3, GTK 4 and libadwaita): game discovery and setup (`installer.py`, a port of `Games.cs`) for Steam, Heroic and Lutris prefixes, mode logic (`livemon.py`, a port of `Modes.cs`) and the Live monitor. Run `tools/linux/unhobblex --help`. |
 | `SceneCatalog.json` and `scripts/` | Scene definitions, setup/launch helpers and recorded demo takes; the release ships them in `UnhobbleX-files` next to the panel, plus the few synthetic regression tests the release checks run. |
 | `assets/` | Reviewed icon, logo and sound inputs. |
 | `release/` | Explicit source allowlist and package verification helpers. |
 
-Core identities and safeguards live in the native handlers and `tools/UnhobbleX/Games.cs`. An unrecognized PhysX build should stay on the original path. Keep original/Exact scheduling separate from cosmetic approximation and gameplay-changing modes. The panel/loader shared-memory offsets and version must stay synchronized.
+Core identities and safeguards live in the native handlers and `tools/UnhobbleX/Games.cs`. An unrecognized PhysX build should stay on the original path. Keep original/Exact scheduling separate from cosmetic approximation and gameplay-changing modes. The panel/loader shared-memory offsets and version must stay synchronized. Under Wine the loader backs the block with a file, `Z:\dev\shm\UnhobbleX\PhysXParCtl_<pid>` (`par_ctl.c`), which the Linux panel maps; `tools/linux/unhobblex_linux/livemon.py` keeps its own copy of the offsets and `installer.py` its own copy of the game and core definitions, so keep both in step with `loader/par_ctl.h` and `Games.cs`.
 
 The README's compatibility table is the public support statement. Update it when core coverage, validation status, modes, installation behavior or hotkeys change. Do not copy claims from older private audits into a release without reconciling later results.
 
