@@ -71,7 +71,8 @@ namespace UnhobbleX
             new GameDef { Name = "Batman: Arkham City GOTY", SteamDir = "Batman Arkham City GOTY", Tail = @"Binaries\Win32", Exe = "BatmanAC.exe", AppId = 200260, LocalCore = true,
                           Effects = "debris, paper and smoke particles", Hint = "Launcher → Graphics → Hardware Accelerated PhysX: Normal or High" },
             // experimental: collision stage of the 2.8.0 fluid path (loader/par_280.c), opt-in, see docs/MIRRORS_EDGE_AUDIT.md
-            new GameDef { Name = "Mirror's Edge (experimental)", SteamDir = "mirrors edge", Tail = "Binaries", Exe = "MirrorsEdge.exe", AppId = 17410, RuntimeVersion = "2.8.0",
+            // Steam ships the original loader in Binaries\PhysXLocal, not beside MirrorsEdge.exe.
+            new GameDef { Name = "Mirror's Edge (experimental)", SteamDir = "mirrors edge", Tail = "Binaries", Exe = "MirrorsEdge.exe", AppId = 17410, SystemLoader = true, RuntimeVersion = "2.8.0",
                           Effects = "glass, debris and particle collision", Hint = "Options → PhysX: on" },
             // not on Steam (AppId 0): found through "Add a game folder…". The exe refuses to start without the launcher's -exec argument.
             new GameDef { Name = "Cryostasis Tech Demo", SteamDir = "", Tail = "", Exe = "cryostasis.exe", SystemLoader = true, RuntimeVersion = "2.7.3", Args = "-exec \"@g.benchmark 1\"", Bundled = @"PhysX\PhysX_8.11.18_SystemSoftware.exe",
@@ -240,10 +241,22 @@ namespace UnhobbleX
 
         static bool IsGameDir(GameDef d, string dir)
         {
+            string reason;
+            return IsGameDir(d, dir, out reason);
+        }
+
+        static bool IsGameDir(GameDef d, string dir, out string reason)
+        {
+            reason = null;
             try
             {
                 string exe = Path.Combine(dir, d.Exe);
-                if (!File.Exists(exe) || (!d.SystemLoader && !File.Exists(Path.Combine(dir, "PhysXLoader.dll")))) return false;
+                if (!File.Exists(exe)) return false;
+                if (!d.SystemLoader && !File.Exists(Path.Combine(dir, "PhysXLoader.dll")))
+                {
+                    reason = "Found " + d.Exe + ", but PhysXLoader.dll is missing beside it. Verify the game files and rescan.";
+                    return false;
+                }
                 if (d.AppId != 50130 && d.AppId != 50280) return true;
                 bool demo = new FileInfo(exe).Length == 24942232 && Crc32(exe) == 0x9CFF890Bu;
                 if (d.AppId == 50280) return demo;
@@ -258,10 +271,21 @@ namespace UnhobbleX
         // A folder the user picked: the game folder itself, or the folder that holds the exe.
         public static GameInfo Identify(string folder)
         {
+            string problem;
+            return Identify(folder, out problem);
+        }
+
+        public static GameInfo Identify(string folder, out string problem)
+        {
+            string missingLoader = null;
             folder = folder.TrimEnd('\\');
             foreach (var d in Defs)
                 foreach (var c in new[] { folder, d.Tail.Length > 0 ? Path.Combine(folder, d.Tail) : folder })
-                    if (IsGameDir(d, c)) return Inspect(Located(d, c, SteamLibraries()));
+                {
+                    if (IsGameDir(d, c, out problem)) return Inspect(Located(d, c, SteamLibraries()));
+                    if (problem != null) missingLoader = problem;
+                }
+            problem = missingLoader;
             return null;
         }
 
@@ -870,7 +894,7 @@ namespace UnhobbleX
             if (!File.Exists(g.LoaderPath))
             {
                 if (!g.Def.SystemLoader) throw new FileNotFoundException("The game's PhysXLoader.dll is missing.", g.LoaderPath);
-                if (Backup(g) == null) File.WriteAllText(Path.Combine(g.Dir, AddedLoaderMarker), "Original installation used the system loader; Remove deletes only UnhobbleX's local loader.\r\n");
+                if (Backup(g) == null) File.WriteAllText(Path.Combine(g.Dir, AddedLoaderMarker), "No loader was present beside the game's executable. Remove deletes only UnhobbleX's local loader.\r\n");
             }
             else if (g.State == LoaderState.Original)
             {
@@ -2268,7 +2292,9 @@ namespace UnhobbleX
             var path = FolderPicker.Pick(this, "Choose the game's folder (the one that contains its .exe)",
                 "Choose the folder of a supported game, e.g. Borderlands 2, Metro 2033, Mafia II or the Cryostasis Tech Demo (the one that contains the game's .exe).");
             if (path == null) return;
-            var g = Installer.Identify(path);
+            string problem;
+            var g = Installer.Identify(path, out problem);
+            if (problem != null) { Say(problem, Warn); return; }
             if (g == null) { Say("No supported game found in that folder (it needs the game's .exe).", Bad); return; }
             Installer.RememberFolder(g.Dir); extra.Add(g);
             GameDiscovery.Invalidate();

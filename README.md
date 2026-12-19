@@ -103,7 +103,7 @@ Files, scripts and logs still use the internal mode names off, exact, enhanced a
 
 **Borderlands 2:** once set up, choose **3 · UnhobbleX+** or **4 · UnhobbleX Max** in Live monitor when you're in a level. If an earlier version installed a Mode 3 effects mod, **Update** removes it (the shared BL2 mod SDK and your other mods stay).
 
-**Mirror's Edge:** setup also installs its experimental effects bridge and glass package for the recognized executable. UnhobbleX Max adds the action effects and flight.
+**Mirror's Edge:** setup also installs its experimental effects bridge and glass package for the recognized executable. UnhobbleX Max adds the action effects and flight. If the Steam copy has its loader in `Binaries\PhysXLocal`, leave it there. Setup adds a loader beside `MirrorsEdge.exe` and Remove deletes the added copy.
 
 **Mini-game:** the fifth tab is a small first-person physics playground I had originally built a long time ago in Blender's Game Engine, for a small demo game on my YouTube when I made [my first video about the problems with PhysX](https://www.youtube.com/watch?v=WtfTqV2ZPO0). This new version is much improved though. Play it in the tab or in its own window. F11 toggles full screen. It runs on the open-source Jolt physics library (original was Bullet physics) plus this project's own threaded water and cloth, so it doesn't need PhysX. It comes in the `UnhobbleX-files` folder.
 
@@ -125,6 +125,7 @@ Steam's Verify can replace the loader with the original; just run setup again af
 
 | Problem | Try this |
 | --- | --- |
+| The panel reports a missing `PhysXLoader.dll` beside the game executable | Verify the game files in your game launcher, then press **Rescan Games**. Don't copy a DLL from another game. |
 | Windows won't let it write to the game folder | Close the game, accept the offer to restart as administrator, and retry. |
 | Panel says "NVIDIA GPU PhysX" | The game is running PhysX on the graphics card, where UnhobbleX does nothing. Set the PhysX processor to CPU in NVIDIA Control Panel and restart the game. |
 | No speed-up or no parallel activity | Turn on PhysX effects, set PhysX to CPU on NVIDIA, and go somewhere that actually uses them. Check the game's row and the loader log. |
