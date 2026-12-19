@@ -13,6 +13,14 @@ namespace UnhobbleX
         const string WindowTitle = "UnhobbleX";
         const string OldWindowTitle = "UnhobbleX · CPU PhysX";      // panels from before the title stopped naming a processor
         static bool IsPanelTitle(string title) { return title == WindowTitle || title == OldWindowTitle; }
+        // Explorer also titles a folder window "UnhobbleX". Accept release and preview
+        // builds, plus another copy of this executable if it was renamed.
+        static bool IsPanelProcess(string name, string currentName)
+        {
+            return string.Equals(name, "UnhobbleX", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "UnhobbleX.preview", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, currentName, StringComparison.OrdinalIgnoreCase);
+        }
         delegate bool EnumWindowProc(IntPtr window, IntPtr data);
         [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowProc callback, IntPtr data);
         [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
@@ -48,15 +56,19 @@ namespace UnhobbleX
         static List<Process> FindProcesses(List<PanelWindow> windows)
         {
             var result=new List<Process>();
+            if (windows.Count == 0) return result;
             using (var current=Process.GetCurrentProcess())
                 foreach (var process in Process.GetProcesses()) {
                     bool keep=false;
                     try {
-                        keep=process.Id != current.Id && process.SessionId == current.SessionId && windows.Exists(w => w.Pid == (uint)process.Id);
+                        keep=windows.Exists(w => w.Pid == (uint)process.Id) && process.Id != current.Id
+                            && process.SessionId == current.SessionId && IsPanelProcess(process.ProcessName, current.ProcessName);
                         if (keep) result.Add(process);
                     } catch { }
                     if (!keep) process.Dispose();
                 }
+            // WM_CLOSE must target only the verified owners, even with a real panel open.
+            windows.RemoveAll(w => !result.Exists(p => w.Pid == (uint)p.Id));
             return result;
         }
         static bool IsRunning(Process process) { try { return !process.HasExited; } catch { return false; } }
