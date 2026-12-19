@@ -1,4 +1,4 @@
-﻿// Games.cs - the embedded Games page: finds games and installs / updates / removes the UnhobbleX loader.
+// Games.cs - the embedded Games page: finds games and installs / updates / removes the UnhobbleX loader.
 // Does by button what tools/install.ps1 does by script, for people who never open a terminal:
 //   * games are found through the Steam library list (or a folder the user points at),
 //   * the loader comes out of this exe (embedded by build.bat) or from a PhysXLoader.dll next to it,
@@ -236,6 +236,18 @@ namespace UnhobbleX
         public static void RememberFolder(string dir)
         {
             try { var l = CustomFolders(); AddUnique(l, dir); Directory.CreateDirectory(Path.GetDirectoryName(SettingsFile)); File.WriteAllLines(SettingsFile, l.ToArray()); } catch (Exception) { }
+        }
+
+        // Match only the selected file. A folder can also contain launchers,
+        // uninstallers or another supported game.
+        public static GameInfo IdentifyExecutable(string path)
+        {
+            if (!File.Exists(path)) return null;
+            string name = Path.GetFileName(path), dir = Path.GetDirectoryName(Path.GetFullPath(path));
+            foreach (var d in Defs)
+                if (string.Equals(name, d.Exe, StringComparison.OrdinalIgnoreCase) && IsGameDir(d, dir))
+                    return Inspect(Located(d, dir, SteamLibraries()));
+            return null;
         }
 
         static bool IsGameDir(GameDef d, string dir)
@@ -1177,6 +1189,7 @@ namespace UnhobbleX
         ToolStripDropDown statusHelpPopup;
         readonly Timer statusPopupTimer = new Timer { Interval = 10000 };
         List<GameInfo> games = new List<GameInfo>(); readonly List<GameInfo> extra = new List<GameInfo>();
+        int extraAtScanStart;
         readonly Font titleFont = new Font("Segoe UI", 20f, FontStyle.Bold), subFont = new Font("Segoe UI", 11f), nameFont = new Font("Segoe UI", 11.5f, FontStyle.Bold),
                       statusFont = new Font("Segoe UI", 10.5f), buttonFont = new Font("Segoe UI", 10f, FontStyle.Bold), smallFont = new Font("Segoe UI", 9f);
         bool building, hasNvidia, scanAgain, scanned; volatile bool closing; bool? onGpu;
@@ -1259,6 +1272,8 @@ namespace UnhobbleX
                 else {
                     var snapshot = (GameDiscovery.Snapshot)e.Result;
                     games = snapshot.Games; hasNvidia = snapshot.HasNvidia; onGpu = snapshot.PhysXOnGpu; scanned = true;
+                    // A picker can finish while the worker is still using its older folder list.
+                    for (int i = extraAtScanStart; i < extra.Count; ++i) ShowSelection(extra[i]);
                     Build();
                 }
                 if (scanAgain) { scanAgain = false; Reload(true); }
@@ -1318,6 +1333,7 @@ namespace UnhobbleX
         {
             if (closing || IsDisposed || Disposing) return;
             if (discovery.IsBusy) { scanAgain |= force; return; }
+            extraAtScanStart = extra.Count;
             GameDiscovery.Start(discovery, new ScanRequest { Force = force, Extra = extra.ToArray() });
         }
 
@@ -1493,7 +1509,7 @@ namespace UnhobbleX
         ViewSwitch powerSwitch;
         Label heading, summary, checkTitle, checkText, resultLabel, foundTitle, foundText, emptyLabel, footerNote;
         Button btnAll, btnFound, btnRemoveAll;
-        LinkLabel btnAdd, btnRefresh;
+        LinkLabel btnAdd, btnExe, btnRefresh;
         List<GameInfo> batch = new List<GameInfo>();
         string renderedKey;
         // Rows show plain words by default; a row's Details button opens its explanation, location, effects and actions.
@@ -1663,9 +1679,10 @@ namespace UnhobbleX
                         btnFound = Btn(foundBanner,"Review setup…",0,0,150,36,delegate { DoSetUpFound(list); },false,
                             "Review the supported games found on this PC and confirm which ones can be set up now.");
                     }
-                    else if(scanned && setUp.Count==0) emptyLabel=Text_(content,"No supported game found. Choose a game folder below to check an installation outside Steam.",0,0,400,44,Dim,statusFont);
+                    else if(scanned && setUp.Count==0) emptyLabel=Text_(content,"Choose the game's folder or its main .exe.",0,0,400,44,Dim,statusFont);
                     footer = new BufferedPanel(); content.Controls.Add(footer);
                     btnAdd = Link(footer,"Browse for Game Folder...",delegate { AddFolder(); },"Choose a game installation folder to check a supported game that automatic discovery missed, including installations outside Steam.");
+                    btnExe = Link(footer,"Browse for Game EXE...",delegate { AddExecutable(); },"Choose the main executable of a supported game without launching it.");
                     btnRefresh = Link(footer,"Rescan Games",delegate { if(operationBusy)return; Say("",Dim); Reload(true); },"Check game folders, installed UnhobbleX files, PhysX settings and running games again.");
                     footerNote = Text_(footer,"Your original game files are backed up before any change, so you can undo it.",0,0,400,40,Dim,smallFont);
                     content.Enabled = !operationBusy;
@@ -1770,9 +1787,15 @@ namespace UnhobbleX
             }
             if(emptyLabel!=null){y+=gap;int emptyH=TextHeight(emptyLabel,w);b.Set(emptyLabel,x,y,w,emptyH);y+=emptyH;}
             y+=gap;
-            b.Set(btnAdd,0,0,btnAdd.Width,btnAdd.Height);
-            b.Set(btnRefresh,narrow?0:btnAdd.Width+P(24),narrow?btnAdd.Height+P(10):0,btnRefresh.Width,btnRefresh.Height);
-            b.Set(footerNote,0,Math.Max(b.Get(btnAdd).Bottom,b.Get(btnRefresh).Bottom)+P(12),w,TextHeight(footerNote,w));
+            int linkX=0, linkY=0, linkBottom=0;
+            foreach (var link in new[] { btnAdd, btnExe, btnRefresh })
+            {
+                if (linkX > 0 && linkX + link.Width > w) { linkX=0; linkY=linkBottom+gap; }
+                b.Set(link,linkX,linkY,link.Width,link.Height);
+                linkX+=link.Width+P(24);
+                linkBottom=Math.Max(linkBottom,linkY+link.Height);
+            }
+            b.Set(footerNote,0,linkBottom+P(12),w,TextHeight(footerNote,w));
             int footerH=b.Get(footerNote).Bottom+P(12);b.Set(footer,x,y,w,footerH);y+=footerH;
             b.Set(content,0,AutoScrollPosition.Y,PanelLayout.ContentWidth(this),y);
             bool changed=b.ApplyNative();
@@ -2262,6 +2285,19 @@ namespace UnhobbleX
             catch (Exception ex) { Say(ex.Message, Bad); }
         }
 
+        void AddExecutable()
+        {
+            if (operationBusy) return;
+            using (var dialog = new OpenFileDialog { Title = "Choose the game's main executable",
+                Filter = "Game executables (*.exe)|*.exe", RestoreDirectory = true })
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                var game = Installer.IdentifyExecutable(dialog.FileName);
+                if (game == null) { Say("Choose a supported game's main .exe. If it isn't recognized, verify the game files and try again.", Bad); return; }
+                AddGame(game);
+            }
+        }
+
         void AddFolder()
         {
             if (operationBusy) return;
@@ -2270,10 +2306,20 @@ namespace UnhobbleX
             if (path == null) return;
             var g = Installer.Identify(path);
             if (g == null) { Say("No supported game found in that folder (it needs the game's .exe).", Bad); return; }
+            AddGame(g);
+        }
+
+        void AddGame(GameInfo g)
+        {
             Installer.RememberFolder(g.Dir); extra.Add(g);
             GameDiscovery.Invalidate();
-            for (int i = 0; i < games.Count; i++) if (games[i].Def == g.Def) games[i] = g;
+            ShowSelection(g);
             Say(DisplayName(g.Def) + " found.", Good);
+        }
+
+        void ShowSelection(GameInfo g)
+        {
+            for (int i = 0; i < games.Count; i++) if (games[i].Def == g.Def) games[i] = g;
         }
 
         protected override void Dispose(bool disposing)

@@ -19,7 +19,7 @@ This tool is a work in progress. So far I have been testing it on my Intel iGPU 
 
 1. Download the Windows ZIP from the [Releases page](https://github.com/villevu/UnhobbleX/releases), extract it and run **UnhobbleX.exe**. Keep the `UnhobbleX-files` folder next to it: it holds the PhysX loader, the test scenes and the mini-game. You don't need the source code, a compiler or Python.
 2. **On an NVIDIA card, set the PhysX processor to CPU** in NVIDIA Control Panel. The tool can detect GPU mode as well but can't speed it up, only display data, useful for benchmarking though.
-3. Close any running games and open **Games / install**. Steam installs are found automatically, and GOG and Epic ones should be too, although that hasn't been tested on real installs yet. For anything else, use **Browse for Game Folder...**.
+3. Close any running games and open **Games / install**. Steam installs are found automatically, and GOG and Epic ones should be too, although that hasn't been tested on real installs yet. If a game is missing, use **Browse for Game Folder...** or **Browse for Game EXE...**. Choose the game's main executable. Selecting it doesn't start the game.
 4. Pick the setup action for each game, review the changes, and confirm. Setup backs up the original loader, adds a private PhysX runtime where needed, and enables PhysX effects if it can find the game's config.
 5. Make sure PhysX effects are enabled in the game, then hit **Play** or launch it normally. The panel connects automatically: **Ready to play** means the files are in place, and **Working** means parallel physics has been detected.
 

@@ -17,6 +17,22 @@ foreach($case in $cases){
     $actual=Find-UnhobbleXGameDirectory -Game $case[0] -LibraryRoots @((Join-Path $root 'missing'),$root)
     if($actual -ne $expected){throw ('Wrong game path: '+$case[0])}
 }
+# With a built panel, check that picking an executable never selects a neighbour.
+$panel=Join-Path $PSScriptRoot '..\tools\UnhobbleX\UnhobbleX.exe'
+if(Test-Path -LiteralPath $panel){
+    [void][Reflection.Assembly]::LoadFrom([IO.Path]::GetFullPath($panel))
+    $mixed=Join-Path $root 'Two games'
+    [void](New-Item -ItemType Directory -Path $mixed)
+    foreach($file in 'metro2033.exe','MetroLL.exe','Launcher.exe','PhysXLoader.dll','PhysXCore.dll'){
+        [IO.File]::WriteAllText((Join-Path $mixed $file),'fixture')
+    }
+    foreach($file in 'Launcher.exe','missing.exe','PhysXCore.dll'){
+        if([UnhobbleX.Installer]::IdentifyExecutable((Join-Path $mixed $file))){throw ('Accepted '+$file)}
+    }
+    $selected=[UnhobbleX.Installer]::IdentifyExecutable((Join-Path $mixed 'metroll.EXE'))
+    if(!$selected -or $selected.Def.Exe -ne 'MetroLL.exe' -or $selected.Dir -ne $mixed -or $selected.CoreOk){throw 'Wrong selected game or core validation'}
+    Write-Output 'Passed panel executable selection checks.'
+}
 $rejected=$false
 try {Find-UnhobbleXGameDirectory -Game BL2 -LibraryRoots @((Join-Path $root 'missing')) | Out-Null}catch{$rejected=$true}
 if(-not $rejected){throw 'Missing installation was accepted'}
