@@ -373,7 +373,7 @@ def prepare(root, output, version, ref=None, standalone_exe=None):
     archive(pending / ("UnhobbleX-" + version + "-windows.zip"), binary, "UnhobbleX-" + version)
     scan(guard, {p.name: p.read_bytes() for p in pending.iterdir()}, private / "archive-privacy.json", artifact=True)
     sums = "".join(digest(p.read_bytes()) + "  " + p.name + "\n" for p in sorted(pending.iterdir()))
-    (pending / "SHA256SUMS.txt").write_text(sums)
+    (pending / "SHA256SUMS.txt").write_bytes(sums.encode())  # write_text would turn \n into \r\n on Windows
     pending.rename(output / "artifacts")
     print("Prepared " + str(len(files)) + " source files with exactly two public docs.")
     print("New repository files: " + str(source))
