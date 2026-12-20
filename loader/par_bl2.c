@@ -264,7 +264,7 @@ static int cmp_task(const void* a, const void* b)
 
 static void __stdcall hook_stage(void* ctx, void* a2, void* a3, void* a4, void* a5, void* map, void** pkts, unsigned count, float dt)
 {
-    ParCtl* cc = g_ctl; cc->heartbeat++;                              // live settings from UnhobbleX.exe
+    ParCtl* cc = g_ctl; cc->heartbeat++; par_cfg_watch(cc);          // live settings from UnhobbleX.exe or physx_par.txt
     if (g_skip) return;
     // Observe the same packet metadata in both modes. last_particles describes
     // the last parallel job and cannot validate an OFF combat benchmark.

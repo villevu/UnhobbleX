@@ -132,6 +132,7 @@ static __inline int par_ctl_mode_level(const ParCtl* c)          // the selected
 }
 
 void par_ctl_init(int enabled, int threads, int log_stats, const char* dir);
+void par_cfg_watch(ParCtl* c);              // call once per physics step: applies an edited physx_par.txt (threads, on/off) without a restart
 void par_ctl_set_game(unsigned game);       // also sets hook_ok
 void par_ctl_push(unsigned flags, double ms);                                   // one stage call (ring buffer + running averages)
 void par_ctl_mark_working(void);                                                // first parallel step: unhobblex_working.txt for the panel (par_ctl_push calls it)

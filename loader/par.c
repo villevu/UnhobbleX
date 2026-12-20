@@ -646,7 +646,7 @@ static int list_len(unsigned char* pkt)
 volatile LONG g_par_packets_seen;                                       // fluid packets (up to 300 particles each) of every call, in every mode (par_metro_take.c)
 static void __fastcall hook_ce60_impl(void* self, void* edx, void* a1, void* a2, void* a3, void* a4, void* a5, void** pkts, unsigned count, float dt)
 {
-    ParCtl* ctl = g_ctl; ctl->heartbeat++;                             // live settings from UnhobbleX.exe
+    ParCtl* ctl = g_ctl; ctl->heartbeat++; par_cfg_watch(ctl);         // live settings from UnhobbleX.exe or physx_par.txt
     _InterlockedExchangeAdd(&g_par_packets_seen, (LONG)count);
     g_dbg_wait_us = g_dbg_tasks = g_dbg_woke = g_dbg_lat_us = g_dbg_log_us = 0;
     if (g_skip) return;
