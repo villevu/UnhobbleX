@@ -162,7 +162,7 @@ void __cdecl par280_begin(void* ret)
     q->bench = g_bench_on; q->reason = 0;
     q->off = !ctl->enabled;
     QueryPerformanceCounter(&q->start);  // Serial/Off stages need normal telemetry too.
-    ctl->heartbeat++; ++g_coll_epoch;
+    ctl->heartbeat++; par_cfg_watch(ctl); ++g_coll_epoch;
     int want = ctl->enabled ? ctl->threads : 1;
     if (want < 2 && !me_sleep_requested()) { _InterlockedIncrement(&g_calls_ser); return; }
     if (_InterlockedCompareExchange(&g_busy, 1, 0) != 0) { q->reason = 2; _InterlockedIncrement(&g_calls_busy); ctl->calls_busy++; return; }   // another scene owns the pool

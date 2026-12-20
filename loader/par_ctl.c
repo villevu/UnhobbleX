@@ -202,3 +202,23 @@ unsigned par_ctl_now_ms(void)
     LARGE_INTEGER n; QueryPerformanceCounter(&n);
     return g_freq ? (unsigned)((n.QuadPart - g_t0) * 1000 / g_freq) : 0;
 }
+
+// physx_par.txt edited while the game runs (a plugin, a script, a text editor): the first number is the thread count, 0 or 1 is off, as at start-up.
+// Checked once a second by file time. The first call only records the time, so values set live from the panel are not overwritten at start.
+void par_cfg_watch(ParCtl* c)
+{
+    static DWORD next; static FILETIME last; static int primed;
+    DWORD now = GetTickCount(); if ((int)(now - next) < 0) return;
+    next = now + 1000;
+    char p[MAX_PATH * 2]; snprintf(p, sizeof(p), "%sphysx_par.txt", c->dir);
+    WIN32_FILE_ATTRIBUTE_DATA d; if (!GetFileAttributesExA(p, GetFileExInfoStandard, &d)) return;
+    if (!primed) { last = d.ftLastWriteTime; primed = 1; return; }
+    if (!CompareFileTime(&d.ftLastWriteTime, &last)) return;
+    last = d.ftLastWriteTime;
+    int v = -1; FILE* f = fopen(p, "r"); if (!f) return;
+    int ok = fscanf(f, "%d", &v); fclose(f);
+    if (ok != 1 || v < 0) return;                                          // half-written or unreadable: the next change tries again
+    if (c->max_threads > 0 && v > c->max_threads) v = c->max_threads;
+    if (v < 2) c->enabled = 0; else { c->threads = v; c->enabled = 1; }
+    if (v < 2) logf_("par: physx_par.txt changed -> off"); else logf_("par: physx_par.txt changed -> %d threads", v);
+}
