@@ -1,4 +1,5 @@
-// sph_pairs_test.c - compares par_bl2_sph_pairs.c with the original code of the PhysXCore.dll of The Bureau, Borderlands 2, Arkham City or Alice: Madness Returns, bit for bit, and times both.
+// sph_pairs_test.c - compares par_bl2_sph_pairs.c with the original code of the PhysXCore.dll of The Bureau, Borderlands 2, Arkham City, Alice: Madness Returns or
+// Borderlands: The Pre-Sequel, bit for bit, and times both.
 // Not part of the loader.  Build (Linux, as build.sh): clang-cl ... sph_pairs_test.c ; run: sph_pairs_test.exe <PhysXCore.dll> [seconds] [sse] [seed] [helping threads]
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,7 @@ static unsigned g_seed = 12345;
 static unsigned rnd(void) { g_seed ^= g_seed << 13; g_seed ^= g_seed >> 17; g_seed ^= g_seed << 5; return g_seed; }
 static float rf(float a, float b) { return a + (b - a) * (float)(rnd() >> 8) / 16777216.0f; }
 static double ms(void) { LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f); return t.QuadPart * 1e3 / f.QuadPart; }
-static const struct { unsigned cell, alloc, free, table; } cores[] = { { 0x08EE00, 0x2C8F3C, 0x2C90DC, 0x2B8B88 }, { 0x0A8E00, 0x35D5F8, 0x35D5FC, 0x34B5D8 }, { 0x08C830, 0x2C3BD4, 0x2C3D74, 0x2B3A80 }, { 0x0656E0, 0x35E788, 0x35E78C, 0x34BAC8 } };
+static const struct { unsigned cell, alloc, free, table; } cores[] = { { 0x08EE00, 0x2C8F3C, 0x2C90DC, 0x2B8B88 }, { 0x0A8E00, 0x35D5F8, 0x35D5FC, 0x34B5D8 }, { 0x08C830, 0x2C3BD4, 0x2C3D74, 0x2B3A80 }, { 0x0656E0, 0x35E788, 0x35E78C, 0x34BAC8 }, { 0x08C920, 0x2C32D4, 0x2C3474, 0x2B4A80 } };
 static void* g_fn;
 static void rounding(unsigned csr) { unsigned short cw = (unsigned short)(0x7F | (csr >> 13 & 3) << 10); if (rnd() & 1) cw |= 0x200; _mm_setcsr(csr); __asm { fldcw cw } }       // the old unit too (two of the cores take square roots with it), with 24 or 53 bits
 static void original(unsigned flag, void* obj, void* cell, const void* A, const void* B, const void* pb)
@@ -91,7 +92,8 @@ int main(int argc, char** argv)
 {
     HMODULE o = argc > 1 ? LoadLibraryExA(argv[1], NULL, DONT_RESOLVE_DLL_REFERENCES) : NULL; if (!o) { printf("cannot load the DLL\n"); return 2; }
     static const unsigned char sig[] = { 0x8B, 0x54, 0x24, 0x0C, 0x0F, 0xB7, 0x42, 0x06, 0x8B, 0x4C, 0x24, 0x14, 0x83, 0xEC }; int w = 0;
-    while (w < 4 && memcmp((char*)o + cores[w].cell, sig, sizeof(sig))) ++w; if (w == 4) { printf("unknown core\n"); return 2; }
+    const int ncores = (int)(sizeof(cores) / sizeof(cores[0]));
+    while (w < ncores && memcmp((char*)o + cores[w].cell, sig, sizeof(sig))) ++w; if (w == ncores) { printf("unknown core\n"); return 2; }
     g_fn = (char*)o + cores[w].cell; *(void**)((char*)o + cores[w].alloc) = (void*)malloc; *(void**)((char*)o + cores[w].free) = (void*)free; g_table = (const unsigned*)((char*)o + cores[w].table);
     double secs = argc > 2 ? atof(argv[2]) : 20; if (argc > 4) g_seed = atoi(argv[4]) | 1;
     par_sph_pairs_init(); if (argc > 3 && !strcmp(argv[3], "sse")) g_lanes = 4; int hn = argc > 5 ? atoi(argv[5]) : 0; for (int i = 0; i < hn; ++i) CloseHandle(CreateThread(NULL, 0, helper, NULL, 0, NULL)); printf("core %d, %d lanes, %d helpers\n", w, g_lanes, hn);

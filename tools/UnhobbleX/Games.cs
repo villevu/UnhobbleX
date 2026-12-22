@@ -56,6 +56,9 @@ namespace UnhobbleX
         {
             new GameDef { Name = "Borderlands 2", SteamDir = "Borderlands 2", Tail = @"Binaries\Win32", Exe = "Borderlands2.exe", AppId = 49520, LocalCore = true,
                           Effects = "liquids, goo and debris", Hint = "Video settings → PhysX Effects: Medium or High" },
+            // its own "2.8.4.6" core in Binaries\Win32: The Bureau's layout at other addresses (collision and SPH; loader/par_bl2.c)
+            new GameDef { Name = "Borderlands: The Pre-Sequel", SteamDir = "BorderlandsPreSequel", Tail = @"Binaries\Win32", Exe = "BorderlandsPreSequel.exe", AppId = 261640, LocalCore = true,
+                          Effects = "liquids, goo and debris", Hint = "Video settings → PhysX Effects: Medium or High" },
             // The Steam build has no PhysXLoader.dll of its own: it uses the one NVIDIA's PhysX System Software installs, and a Steam verify does not add one.
             new GameDef { Name = "Metro 2033", SteamDir = "Metro 2033", Tail = "", Exe = "metro2033.exe", AppId = 43110, SystemLoader = true, Bundled = @"install\PhysX_10.02.22_9.10.0222_SystemSoftware.exe",
                           Effects = "debris and particles", Hint = "Options → Advanced PhysX: on" },
@@ -90,6 +93,7 @@ namespace UnhobbleX
         const long CoreBl2 = 4318208, Core283New = 4788776, Core283Old = 3032416; const uint CoreBl2Crc = 0x986310DDu;
         const long CoreLastLight = 3421504; const uint CoreLastLightCrc = 0x31808860u;
         const long CoreArkhamCity = 3569000; const uint CoreArkhamCityCrc = 0x0048B81Fu;          // Arkham City GOTY's own 2.8.4.6 ("special\bm2-pcpatch")
+        const long CorePreSequel = 4029440; const uint CorePreSequelCrc = 0x721E6935u;            // Borderlands: The Pre-Sequel's own "2.8.4.6" (June 2012)
         const long CoreArkham = 4113760; const uint CoreArkhamCrc = 0xE7E0E2FAu;
         const long CoreArkham58 = 5827112; const uint CoreArkham58Crc = 0xC20196E2u;                // 2.8.1.58 from PhysX 9.23.1019 (current NVIDIA drivers): collision stage only
         const long Core281v57 = 5833784; const uint Core281v57Crc = 0xDB4C211Du;                    // 2.8.1.57 from PhysX 9.19.0218: 2.8.1.58's code, other pointers into .rdata
@@ -502,7 +506,7 @@ namespace UnhobbleX
         }
 
         // ---------------------------------------------------------------- the game's own PhysX effects setting
-        // Borderlands 2 and both Arkhams (UE3 ini, PhysXLevel 0 = off), Mirror's Edge (TdEngine.ini: the options menu's PhysX switch is SystemSettings
+        // Borderlands 2, the Pre-Sequel and both Arkhams (UE3 ini, PhysXLevel 0 = off), Mirror's Edge (TdEngine.ini: the options menu's PhysX switch is SystemSettings
         // PhysXEnhanced=True/False), both Metros (user.cfg, ph_advanced_physX) and Mafia II (the APEX PhysX option in its binary profile.dat, 0 = off; see
         // Mafia2Profile.cs; the Public Demo writes the same profile, and its schema has the same layout). The games write them on exit, so they are
         // changed only while the game is closed; the first change keeps a copy as <file>.unhobblex.bak.
@@ -514,6 +518,7 @@ namespace UnhobbleX
             {
                 if (d.Exe == "darkestofdays.exe") { if (!string.IsNullOrEmpty(dir)) l.Add(Path.Combine(dir, @"base\interface\user.cfg")); }   // UseApex 0 / 1 / 2 (APEX Effects off / Medium / High)
                 else if (d.Exe == "Borderlands2.exe") l.Add(Path.Combine(docs, @"My Games\Borderlands 2\WillowGame\Config\WillowEngine.ini"));
+                else if (d.Exe == "BorderlandsPreSequel.exe") l.Add(Path.Combine(docs, @"My Games\Borderlands The Pre-Sequel\WillowGame\Config\WillowEngine.ini"));
                 else if (d.Exe == "ShippingPC-BmGame.exe") l.Add(Path.Combine(docs, @"Square Enix\Batman Arkham Asylum GOTY\BmGame\Config\BmEngine.ini"));
                 else if (d.Exe == "BatmanAC.exe")       // the launcher's choice (UserEngine.ini, UTF-16) is applied over BmEngine.ini when the game starts: both must say on
                     foreach (var n in new[] { "UserEngine.ini", "BmEngine.ini" }) l.Add(Path.Combine(docs, @"WB Games\Batman Arkham City GOTY\BmGame\Config\" + n));
@@ -533,12 +538,12 @@ namespace UnhobbleX
         // Whether the panel can read this game's PhysX effects setting at all, once the game has written it.
         public static bool ReadsEffects(GameDef d)
         {
-            return d.Exe == "Borderlands2.exe" || d.Exe == "ShippingPC-BmGame.exe" || d.Exe == "BatmanAC.exe" || d.Exe == "metro2033.exe" || d.Exe == "MetroLL.exe"
+            return d.Exe == "Borderlands2.exe" || d.Exe == "BorderlandsPreSequel.exe" || d.Exe == "ShippingPC-BmGame.exe" || d.Exe == "BatmanAC.exe" || d.Exe == "metro2033.exe" || d.Exe == "MetroLL.exe"
                 || d.Exe == "MirrorsEdge.exe" || d.Exe == "darkestofdays.exe" || Mafia2(d);
         }
         static bool Mafia2(GameDef d) { return d.AppId == 50130 || d.AppId == 50280; }
 
-        static string IniSection(GameDef d) { return d.Exe == "Borderlands2.exe" ? "SystemSettings" : "Engine.Engine"; }
+        static string IniSection(GameDef d) { return d.Exe == "Borderlands2.exe" || d.Exe == "BorderlandsPreSequel.exe" ? "SystemSettings" : "Engine.Engine"; }
         const string BoolPattern = "True|False";
         // Mafia II's option schema, edit\tables\gameparams.bin, is beside the pc folder the game runs from.
         static string Mafia2Schema(string dir)
@@ -697,6 +702,12 @@ namespace UnhobbleX
                     if (g.Def.Exe == "BatmanAC.exe")
                     {
                         if (new FileInfo(local).Length == CoreArkhamCity && Crc32(local) == CoreArkhamCityCrc) { g.CoreOk = true; g.CoreText = "Verified PhysX build: particle collision, SPH and cloth threading. UnhobbleX+ offers an experimental smoke and cloth preview."; }
+                        else g.CoreText = "Unrecognized PhysXCore.dll build. UnhobbleX will leave this game untouched." + Found(local);
+                        return;
+                    }
+                    if (g.Def.Exe == "BorderlandsPreSequel.exe")
+                    {
+                        if (new FileInfo(local).Length == CorePreSequel && Crc32(local) == CorePreSequelCrc) { g.CoreOk = true; g.CoreText = "PhysX 2.8.4.6 supported (new, little tested): particle collision and SPH threading."; }
                         else g.CoreText = "Unrecognized PhysXCore.dll build. UnhobbleX will leave this game untouched." + Found(local);
                         return;
                     }
