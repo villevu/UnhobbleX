@@ -32,6 +32,17 @@ extern void logf_(const char* fmt, ...);
 #include "mafia_query_cache.h"
 extern int  par_bl2_try_install(HMODULE core, int stats, int skip);
 extern int  par_280_install(unsigned char* base, int which);
+extern int  par_281_hash_install(unsigned char* base);
+extern int  par_281_conv_install(unsigned char* base);
+extern int  par_281_nbr_install(unsigned char* base, const char* dir);
+extern void par_wine_math_install(const char* dir);
+extern void par_281_conv_report(void);
+#ifdef PAR_281_REC
+extern void par_281_rec_install(unsigned char* base); extern void par_281_rec_flush(void);   // diagnostic build only (par_281_rec.c)
+#endif
+#ifdef PAR_WAITDIAG
+extern void par_waitdiag_install(void); extern void par_waitdiag_report(void);                 // diagnostic build only (par_waitdiag.c)
+#endif
 extern void par_273_install(unsigned char* base);
 extern void par_283_tri_install(unsigned char* base, const char* dir);
 extern void ll_debris_install(unsigned char* core, const char* dir);
@@ -905,6 +916,13 @@ void par_report(void)
     extern void mafia_debris_report(void); mafia_debris_report();
     par_bl2_report();
     par_280_report();
+    par_281_conv_report();
+#ifdef PAR_281_REC
+    par_281_rec_flush();
+#endif
+#ifdef PAR_WAITDIAG
+    par_waitdiag_report();
+#endif
     par_cloth_report();
     qreport();
     qcreport();
@@ -926,8 +944,9 @@ typedef struct CoreVariant {
                                      // the work is in par_280.c; its NxScene vtable is not mapped (no profiler / scene trace hooks, no cloth)
 } CoreVariant;
 static const CoreVariant g_variants[] = {
-    // 0: NVIDIA PhysX System Software 2024 build of v2.8.3 (4,788,776 bytes) - Metro 2033 benchmark / modern installs
-    { "2.8.3 (4,788,776 bytes)", 0x15CE60, 0x15A260, 6,
+    // 0: v2.8.3.46 of the current NVIDIA PhysX System Software (4,788,776 bytes); the 9.19.0218 one GOG ships with Metro 2033 (4,793,792 bytes)
+    //    has the same code, signed again: the signature finds both
+    { "2.8.3.46 (NVIDIA PhysX System Software)", 0x15CE60, 0x15A260, 6,
       { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x4C, 0x83, 0x7D, 0x20, 0x00, 0xD9, 0x45, 0x24, 0xD9, 0x51, 0x3C, 0x89, 0x4D, 0xF4 }, 19 },
     // 1: PhysX System Software 9.10.0513 (the one on Mafia II's disc/_3rd folder) v2.8.3 (3,032,416 bytes): sub esp,48h / cmp [esp+64h],0 / fld [esp+68h] / push ebx / mov ebx,ecx / fst [ebx+3Ch]
     { "2.8.3 (3,032,416 bytes, 2010)", 0x19CE00, 0x19A260, 8,
@@ -1059,6 +1078,12 @@ void par_install(HMODULE core, const char* dir)
     if (g_skip) logf_("par: *** SKIP MODE: fluid collision is NOT executed (timing experiment) ***");
     LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_freq_us = (double)f.QuadPart / 1e6;
     g_base = (unsigned char*)core;
+    {   // profiler zone markers that query the thread and run cpuid on every call with no profiler attached (par_zones.c): every core and APEX build
+        // that has the exact functions (the PhysX 9.23.1019 cores 2.7.1 - 2.8.1, Darkest of Days's APEX_release.dll); no match leaves a module alone
+        extern int par_zones_install(HMODULE mod, const char* what);
+        par_zones_install(core, "PhysXCore.dll");
+        HMODULE apex = GetModuleHandleA("APEX_release.dll"); if (apex) par_zones_install(apex, "APEX_release.dll");
+    }
     if (par_bl2_try_install(core, g_stats, g_skip)) return;              // Borderlands 2 core: see par_bl2.c
     // Installed 2.7.3 runtime core (Cryostasis). It has no packet loop / context constructor to recognise it by; the collision stage is 2.8.0's
     // (par_280.c checks its code and both call sites), so it is identified by the whole file. Cloth is not mapped for this core.
@@ -1080,13 +1105,35 @@ void par_install(HMODULE core, const char* dir)
     }
     // 2.8.1.58 of PhysX System Software 9.23.1019 (what current NVIDIA drivers install; Arkham): the audited 2.8.1.51 source recompiled with frame pointers,
     // not a moved copy. Only the threaded collision stage is mapped on it (par_280.c checks its code and both call sites); cloth stays the stock code.
-    if (par_core_file_matches(core, 5827112, 0xC20196E2u)) {
-        if (par_280_install(g_base, 5)) {
-            g_threads = n; par_ctl_set_game(PC_GAME_ARKHAM);
-            logf_("par: hook installed in core 2.8.1.58, 5,827,112 bytes (Arkham Asylum; collision stage only on this build), %s, %d threads total", enabled ? "ENABLED" : "dormant", n);
+    // 2.8.1.57 of PhysX System Software 9.19.0218 is the same code (par_280.c entry 8). Darkest of Days runs on either: it gets its own game id, so none of
+    // Arkham Asylum's game-specific paths (cloth, effects) can switch on there, and every other 2.8.1 build stays on the original path in that game.
+    int darkest = 0;
+    { char exe[MAX_PATH]; DWORD k = GetModuleFileNameA(NULL, exe, sizeof exe);
+      if (k && k < sizeof exe) { const char* b = strrchr(exe, '\\'); darkest = !_stricmp(b ? b + 1 : exe, "darkestofdays.exe"); } }
+    int is57 = par_core_file_matches(core, 5833784, 0xDB4C211Du);
+    if (is57 || par_core_file_matches(core, 5827112, 0xC20196E2u)) {
+        if (par_280_install(g_base, is57 ? 8 : 5)) {
+            g_threads = n; par_ctl_set_game(darkest ? PC_GAME_DARKEST : PC_GAME_ARKHAM);
+            par_281_hash_install(g_base);         // exact table CRC for the fluid grid-cell hash (par_281_hash.c)
+            par_281_conv_install(g_base);         // exact SSE2 particle-convex and particle-triangle tests (par_281_conv.c)
+            par_281_nbr_install(g_base, g_ctl->dir);   // the fluid neighbour search on the pool, exact (par_281_nbr.c)
+            // Darkest of Days: the rest of its fluid step is the 2.7.3.57 pipeline (par_273.h): the cell-hash build, the reorder and the SPH passes on
+            // threads, and the shape lists the boxes above leave out skipped where they cannot reach (par_273_nbr.c, par_273_dyn.c, par_273_coll.c).
+            // After the par_281 hooks, so that it leaves their call sites alone.
+            if (darkest) { par_273_set_build(PAR_273_281); par_273_install(g_base); }
+            par_wine_math_install(g_ctl->dir);         // under Wine: its slow msvcr80 square root and floor, exact (par_wine_math.c)
+#ifdef PAR_281_REC
+            par_281_rec_install(g_base);
+#endif
+#ifdef PAR_WAITDIAG
+            par_waitdiag_install();
+#endif
+            logf_("par: hook installed in core %s (%s), %s, %d threads total", is57 ? "2.8.1.57, 5,833,784 bytes" : "2.8.1.58, 5,827,112 bytes",
+                  darkest ? "Darkest of Days; the fluid pipeline hooks" : "Arkham Asylum; collision stage only on this build", enabled ? "ENABLED" : "dormant", n);
         }
         return;
     }
+    if (darkest) { logf_("par: Darkest of Days on a PhysX core other than 2.8.1.57/2.8.1.58 - hook NOT installed (only those are checked for this game)"); return; }
     const CoreVariant* cv = NULL; int variant = -1;
     {
         IMAGE_NT_HEADERS32* nt = (IMAGE_NT_HEADERS32*)(g_base + ((IMAGE_DOS_HEADER*)g_base)->e_lfanew);

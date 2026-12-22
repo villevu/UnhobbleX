@@ -30,6 +30,8 @@ extern void logf_(const char* fmt, ...);
 // The Borderlands 2 RVAs below; par_bl2_try_install also accepts Batman: Arkham City's core (g_builds): the same 2.8.4 source ("specialm2-pcpatch"),
 // built with another compiler.  Its stage is BL2's instruction for instruction, the slot constructor writes the same 0x19C-byte layout and the packet
 // function reads the packet and slot at the same offsets (docs/ARKHAM_CITY_AUDIT.md).
+// The Bureau: XCOM Declassified's core is a third build, 2.8.4.8, made with BL2's compiler: stage, packet function, slot constructor, SPH passes and
+// createFluid are BL2's instruction for instruction, only addresses differ.
 static unsigned RVA_STAGE = 0x24FDE0, RVA_SITE = 0x24FF92 /* call RVA_PKT inside the stage */, RVA_PKT = 0x24F5B0, RVA_CTOR = 0x0386B0;
 #define STEAL           9               // sub esp,40h ; movss xmm0,[esp+64h]
 #define HEAD_BYTES      0x58            // ctx parameter block
@@ -38,12 +40,20 @@ static unsigned RVA_STAGE = 0x24FDE0, RVA_SITE = 0x24FF92 /* call RVA_PKT inside
 #define SHADOW_BYTES    0x240
 #define XF_BYTES        56
 typedef struct Bl2Build {
-    const char* name; unsigned bytes, crc, stage, site, pkt, ctor, pkt_frame; int game, full;     // full: BL2's createFluid / own-fluid hooks too
+    const char* name; unsigned bytes, crc, stage, site, pkt, ctor, pkt_frame, createfluid, cf_frame; int game, full;     // full: BL2's own-fluid hooks too
 } Bl2Build;
 static const Bl2Build g_builds[] = {
-    { "2.8.4.6 (Borderlands 2, 4,318,208 bytes)", 4318208, 0x986310DDu, 0x24FDE0, 0x24FF92, 0x24F5B0, 0x0386B0, 0xE52C, PC_GAME_BL2, 1 },
+    { "2.8.4.6 (Borderlands 2, 4,318,208 bytes)", 4318208, 0x986310DDu, 0x24FDE0, 0x24FF92, 0x24F5B0, 0x0386B0, 0xE52C, 0x119EB0, 0x184, PC_GAME_BL2, 1 },
     // Batman: Arkham City GOTY's own core (Binaries\Win32): collision, SPH and read-only createFluid diagnostics.
-    { "2.8.4.6 (Arkham City, 3,569,000 bytes)", 3569000, 0x0048B81Fu, 0x237070, 0x237222, 0x236850, 0x02AF60, 0xE524, PC_GAME_ARKHAM_CITY, 0 },
+    { "2.8.4.6 (Arkham City, 3,569,000 bytes)", 3569000, 0x0048B81Fu, 0x237070, 0x237222, 0x236850, 0x02AF60, 0xE524, 0x1012B0, 0x14C, PC_GAME_ARKHAM_CITY, 0 },
+    // The Bureau: XCOM Declassified's own core (Binaries\Win32): collision, SPH and read-only createFluid diagnostics.
+    { "2.8.4.8 (The Bureau: XCOM Declassified, 4,029,440 bytes)", 4029440, 0xDD52B838u, 0x24DB00, 0x24DCB2, 0x24D2D0, 0x0379E0, 0xE52C, 0x117850, 0x184, PC_GAME_BUREAU, 0 },
+    // Borderlands: The Pre-Sequel's own core (Binaries\Win32): BL2's 2.8.4.6 code built again (14 June 2012), within a few hundred bytes of The Bureau's
+    // addresses and the same file size as its core, so it is told apart by the signatures at these addresses and then the CRC. Collision, SPH and
+    // read-only createFluid diagnostics; BL2's own-fluid hooks are not ported (they need the game's exe).
+    { "2.8.4.6 (Borderlands: The Pre-Sequel, 4,029,440 bytes)", 4029440, 0x721E6935u, 0x24DBE0, 0x24DD92, 0x24D3B0, 0x037960, 0xE52C, 0x117990, 0x184, PC_GAME_TPS, 0 },
+    // Alice: Madness Returns' own core (Binaries\Win32, the loader is in PhysXLocal below it): Arkham City's fluid code, instruction for instruction, at other addresses.
+    { "2.8.4.4 (Alice: Madness Returns, 3,567,104 bytes)", 3567104, 0xC5BC4653u, 0x235580, 0x235732, 0x234D60, 0x0377E0, 0xE524, 0x10D060, 0x14C, PC_GAME_ALICE, 0 },
 };
 #define MAX_WORKERS     31
 #define PKT_CELL        0x30            // packet+0x30 -> cell record {s16 x,y,z; u16 count @+6; u16 first @+8}
@@ -454,9 +464,8 @@ static void __stdcall hook_stage(void* ctx, void* a2, void* a3, void* a4, void* 
 }
 
 // ------------------------------------------------------------------------------------------------ diagnostics: log fluid creation
-// NpScene::createFluid (119EB0, thiscall, one stack arg = NxFluidDesc*).  Logs what the game asks for; with the opt-in own-fluid
+// NpScene::createFluid (BL2: 119EB0, thiscall, one stack arg = NxFluidDesc*).  Logs what the game asks for; with the opt-in own-fluid
 // preview armed (par_bl2_ownfluid.cpp, PXPAR_BL2_OWNFLUID=1) a fluid created in Mode 3 may be UnhobbleX's instead of the core's.
-#define RVA_CREATEFLUID 0x119EB0
 typedef void* (__fastcall *cf_fn)(void* scene, void* edx, void* desc);
 static cf_fn g_cf;
 static int g_cf_bl2;
@@ -532,11 +541,17 @@ static unsigned crc32_file(const char* path)
 extern void par_bl2_sph_install(unsigned char* base, int stats, int game);
 extern void par_bl2_sph_report(void);
 extern void par_city_cloth_budget_install(unsigned char* base);
+extern void par_bl2_contact_install(unsigned char* base, int game);
+extern void par_bl2_contact_report(void);
+extern void par_city_field_install(unsigned char* base, int game);
+extern void par_city_field_report(void);
 
 void par_bl2_report(void)
 {
     if (!g_installed) return;
     par_bl2_sph_report();
+    par_bl2_contact_report();
+    par_city_field_report();
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
     if (g_calls_par || g_calls_ser || g_calls_busy)
         logf_("par/bl2: calls parallel %ld, serial %ld, busy-fallback %ld, queue mismatches %ld, avg parallel call %.3f ms", g_calls_par, g_calls_ser, g_calls_busy, g_calls_mismatch,
@@ -592,11 +607,9 @@ int par_bl2_try_install(HMODULE core, int stats, int skip)
     FlushInstructionCache(GetCurrentProcess(), tgt, 16);
 
     {                                                                       // read-only diagnostics; own-fluid preview remains BL2-only
-        static const unsigned char sig_bl2[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x81, 0xEC, 0x84, 0x01, 0x00, 0x00 };
-        static const unsigned char sig_city[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x81, 0xEC, 0x4C, 0x01, 0x00, 0x00 };
-        unsigned cf_rva = bd->full ? RVA_CREATEFLUID : 0x1012B0;
-        const unsigned char* sig_cf = bd->full ? sig_bl2 : sig_city;
-        if (memcmp(base + cf_rva, sig_cf, sizeof(sig_bl2))) logf_("par/bl2: createFluid signature mismatch - fluid logging off");
+        unsigned char sig_cf[12] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x81, 0xEC }; *(unsigned*)(sig_cf + 8) = bd->cf_frame;   // ... ; sub esp,<frame>
+        unsigned cf_rva = bd->createfluid;
+        if (cf_rva + sizeof(sig_cf) > image || memcmp(base + cf_rva, sig_cf, sizeof(sig_cf))) logf_("par/bl2: createFluid signature mismatch - fluid logging off");
         else {
             unsigned char* ct = (unsigned char*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
             unsigned char* cg = base + cf_rva;
@@ -622,6 +635,8 @@ int par_bl2_try_install(HMODULE core, int stats, int skip)
     g_ctl->workload_stats_version = 1;
     par_bl2_sph_install(base, stats, bd->game);                             // SPH density/force passes (par_bl2_sph.c)
     if (bd->game == PC_GAME_ARKHAM_CITY) par_city_cloth_budget_install(base);
+    par_bl2_contact_install(base, bd->game);                                     // contacts with meshes, vectorised (par_bl2_contact.c)
+    if (bd->game == PC_GAME_ARKHAM_CITY || bd->game == PC_GAME_ALICE) par_city_field_install(base, bd->game);           // force fields on particles and cloth (par_city_field.c)
     logf_("par/bl2: hook installed in core %s (stage core+0x%X, packet core+0x%X), %s, %d threads total, serial below %d us predicted, task floor %d us, forced split above %d particles",
           bd->name, RVA_STAGE, RVA_PKT, g_ctl->enabled ? "ENABLED" : "dormant", g_ctl->threads, g_ctl->min_us, g_ctl->target_us, g_ctl->split_min);
     return 1;

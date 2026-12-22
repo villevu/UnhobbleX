@@ -136,6 +136,10 @@ int ovl_convert_card(unsigned* dst, const unsigned* src, int w, int h, int kind)
 #define OVL_GAME_CRYO    5
 #define OVL_GAME_MAFIA   6
 #define OVL_GAME_ARKHAM_CITY 7
+#define OVL_GAME_BUREAU  9
+#define OVL_GAME_ALICE   10
+#define OVL_GAME_DARKEST 11
+#define OVL_GAME_TPS     12
 #define OVL_POPUP_COLS      40      // characters per line: what fits the card's width with the popup's margins
 #define OVL_POPUP_LINES     12
 #define OVL_POPUP_UNFOLD_MS 220

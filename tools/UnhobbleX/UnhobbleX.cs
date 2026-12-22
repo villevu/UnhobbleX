@@ -2199,7 +2199,7 @@ namespace UnhobbleX
         // ---------------------------------------------------------------- connection
         void Connect()
         {
-            foreach (var nm in new[] { "Borderlands2", "metro2033", "MetroLL", "mafia2", "ShippingPC-BmGame", "BatmanAC", "MirrorsEdge", "cryostasis", "minisim", "fpstest" })       // minisim / fpstest = my test harnesses
+            foreach (var nm in new[] { "Borderlands2", "BorderlandsPreSequel", "metro2033", "MetroLL", "mafia2", "ShippingPC-BmGame", "BatmanAC", "MirrorsEdge", "cryostasis", "darkestofdays", "minisim", "fpstest" })       // minisim / fpstest = my test harnesses
                 foreach (var p in Process.GetProcessesByName(nm))
                     using (p)
                     {
@@ -2641,6 +2641,7 @@ namespace UnhobbleX
         {
             string n = (b.Name ?? "").ToLowerInvariant();
             if (n.StartsWith("borderlands2")) return "Borderlands 2";
+            if (n.StartsWith("borderlandspresequel")) return "Borderlands: The Pre-Sequel";
             if (n.StartsWith("metro2033")) return "Metro 2033";
             if (n.StartsWith("metroll")) return "Metro: Last Light";
             if (n.StartsWith("shippingpc-bmgame")) return "Batman: Arkham Asylum";
@@ -2648,6 +2649,7 @@ namespace UnhobbleX
             if (n.StartsWith("mafia2")) return "Mafia II";
             if (n.StartsWith("mirrorsedge")) return "Mirror's Edge";
             if (n.StartsWith("cryostasis")) return "Cryostasis";
+            if (n.StartsWith("darkestofdays")) return "Darkest of Days";
             if (b.I(Off.Game) == 3) return "PhysX 2.8.1 game";
             return b.I(Off.Game) == 2 ? "Borderlands 2" : (b.I(Off.Game) == 1 ? "PhysX 2.8.3 game" : "unknown core");
         }
@@ -2670,7 +2672,7 @@ namespace UnhobbleX
             // Only read/build the physics chart and detailed strings when they can be seen.
             if (!compact && WindowState != FormWindowState.Minimized)
             {
-                lblLast.Text = string.Format("Last parallel step: {0} {4}, {1} particles → {2} tasks, {3} helper threads", b.I(Off.LastPackets), b.I(Off.LastParticles), b.I(Off.LastTasks), b.I(Off.LastWoken), b.I(Off.LastKind) == 1 ? "cloths" : "packets");
+                lblLast.Text = string.Format("Last parallel step: {0} {4}, {1} particles → {2} tasks, {3} helper threads", b.I(Off.LastPackets), b.I(Off.LastParticles), b.I(Off.LastTasks), b.I(Off.LastWoken), b.I(Off.LastKind) == 1 ? "cloths" : b.I(Off.LastKind) == 2 ? "effect samplers" : "packets");
                 float work = b.F(Off.LastWork), wall = b.F(Off.LastWall);
                 lblTimes.Text = string.Format("That step: {0:0.00} ms of work finished in {1:0.00} ms", work, wall);
                 lblEff.Text = string.Format("Thread efficiency {0:0}%   (busiest thread: {1:0.00} ms)", b.F(Off.AvgEff), b.F(Off.LastMaxThr));
@@ -2713,9 +2715,9 @@ namespace UnhobbleX
             if (WindowState == FormWindowState.Minimized) return;
             string note = "";
             int fst = b.I(Off.FpsState);
-            if ((fst & 4) != 0 && (fst & 3) == 0) note = "The frame counter could not be installed on this system (see physx_loader.log). Everything else works.";
+            if ((fst & 4) != 0 && (fst & (3 | 256)) == 0) note = "The frame counter could not be installed on this system (see physx_loader.log). Everything else works.";
             else if (frames.T.Count == 0) note = "Waiting for frames ... the counter starts about 8 s after the game's PhysX started and needs the game to be rendering.";
-            lblFpsSrc.Text = (fst & 1) != 0 ? "counted via Direct3D 9" : ((fst & 2) != 0 ? "counted via DXGI (Direct3D 10/11)" : "");
+            lblFpsSrc.Text = (fst & 1) != 0 ? "counted via Direct3D 9" : (fst & 2) != 0 ? "counted via DXGI (Direct3D 10/11)" : (fst & 256) != 0 ? "counted via OpenGL (SwapBuffers)" : "";
             UpdateFps((long)(uint)b.I(Off.ClockMs), note);
             if (!compact) UpdateHobble(b);
         }

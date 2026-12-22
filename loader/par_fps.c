@@ -6,7 +6,11 @@
 //   * Microsoft system DLLs are built hot-patchable:  8B FF (mov edi,edi) with 5 spare bytes in front.  We write `jmp hook` into the 5 spare bytes and then
 //     swap the 2 bytes `8B FF` for `EB F9` (jmp short back to the spare bytes) with one atomic 16-bit compare-exchange.  The original is simply f+2.
 //   * If something else (a Steam/driver overlay) already detoured the function we redirect their jump instead and call their target.
-//   * Any other prologue: not hooked, the panel shows "FPS not available".
+//   * DLLs built with GCC/MinGW (DXVK's d3d9.dll / dxgi.dll under Wine and Proton) start with plain frame setup such as push ebp; mov ebp,esp;
+//     sub esp,N.  Those whole instructions (5 to 8 bytes) are copied into a trampoline that jumps back, and replaced by `jmp hook` with one atomic
+//     8-byte compare-exchange.  The original is the trampoline.
+//   * Any other prologue: if the object's vtable is a static one inside the module (DXVK's are), its slot is swapped instead (hook_vtable_slot).
+//     Without that, not hooked and the panel shows "FPS not available".
 // The hook records QueryPerformanceCounter keyed by the device pointer and calls the original.  Everything is wrapped in SEH.
 #include "par_ctl.h"
 #include "par_overlay_gfx.h"
@@ -200,6 +204,27 @@ static int in_module(const char* mod, void* p)
     return (unsigned char*)p >= base && (unsigned char*)p < base + nt->OptionalHeader.SizeOfImage;
 }
 
+// Length of one prologue instruction that can run from any address (no relative jumps or calls; 32-bit x86 has no instruction-relative data
+// addresses), or 0 for anything else.  Enough for the frame setup GCC emits, e.g. DXVK's d3d9 Present: 55 89 E5 83 EC 18 (push ebp; mov ebp,esp;
+// sub esp,18h) and its DXGI Present: 55 89 E5 8B 45 08 (push ebp; mov ebp,esp; mov eax,[ebp+8]).  Also the stack realignment Wine's own exports start
+// with, e.g. gdi32's SwapBuffers: 8D 4C 24 04 83 E4 F0 (lea ecx,[esp+4]; and esp,-16).
+static int plain_insn_len(const unsigned char* p)
+{
+    if (p[0] >= 0x50 && p[0] <= 0x57) return 1;                                         // push reg
+    if ((p[0] == 0x89 || p[0] == 0x8B || p[0] == 0x31 || p[0] == 0x33) && p[1] >= 0xC0) return 2;   // mov/xor reg,reg
+    if ((p[0] == 0x89 || p[0] == 0x8B) && (p[1] & 7) != 4) {                            // mov reg,[base+disp] / mov [base+disp],reg, no SIB byte
+        unsigned mod = p[1] >> 6;
+        if (mod == 1) return 3;                                                         // [base+disp8]
+        if (mod == 2) return 6;                                                         // [base+disp32]
+        if (mod == 0) return (p[1] & 7) == 5 ? 6 : 2;                                   // [disp32] / [base]
+    }
+    if (p[0] == 0x83 && p[1] == 0xEC) return 3;                                         // sub esp, imm8
+    if (p[0] == 0x83 && p[1] == 0xE4) return 3;                                         // and esp, imm8
+    if (p[0] == 0x8D && (p[1] & 0xC7) == 0x44 && p[2] == 0x24) return 4;                // lea reg,[esp+disp8]
+    if (p[0] == 0x81 && p[1] == 0xEC) return 6;                                         // sub esp, imm32
+    return 0;
+}
+
 // Redirect the function `f` to `hook`; returns the address to call for the original behaviour, or NULL if the prologue is not one we understand.
 static int hook_function(unsigned char* f, void* hook, const char* what, void** orig_out)       // *orig_out is set BEFORE the hook goes live
 {
@@ -232,8 +257,52 @@ static int hook_function(unsigned char* f, void* hook, const char* what, void** 
         logf_("par/fps: %s hooked (chained behind another detour at %p -> %p)", what, (void*)jmp, (void*)dest);
         return 1;
     }
-    logf_("par/fps: %s prologue not understood (%02X %02X %02X %02X %02X %02X) - FPS not available through it", what, f[0], f[1], f[2], f[3], f[4], f[5]);
+    int n = 0;                                                                         // a plain prologue (GCC/MinGW builds such as DXVK under Wine/Proton)
+    while (n < 5) { int len = plain_insn_len(f + n); if (!len) { n = 0; break; } n += len; }
+    if (n >= 5 && n <= 8) {
+        unsigned char* tramp = (unsigned char*)VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);  // kept for the life of the process
+        if (!tramp) return 0;
+        memcpy(tramp, f, n);                                                           // the moved instructions, then jmp to the rest of the function
+        tramp[n] = 0xE9; *(int*)(tramp + n + 1) = (int)((f + n) - (tramp + n + 5));
+        FlushInstructionCache(GetCurrentProcess(), tramp, 16);
+        if (!VirtualProtect(f, 8, PAGE_EXECUTE_READWRITE, &old)) { VirtualFree(tramp, 0, MEM_RELEASE); return 0; }
+        *orig_out = tramp;
+        LONGLONG oldq = *(volatile LONGLONG*)f, newq; unsigned char patch[8]; memcpy(patch, &oldq, 8);
+        patch[0] = 0xE9; *(int*)(patch + 1) = (int)((unsigned char*)hook - (f + 5));
+        for (int i = 5; i < n; ++i) patch[i] = 0x90;                                   // the rest of a moved instruction: never executed, kept tidy
+        memcpy(&newq, patch, 8);
+        LONGLONG got = _InterlockedCompareExchange64((volatile LONGLONG*)f, newq, oldq); // all 5..8 bytes change in one step
+        VirtualProtect(f, 8, old, &old); FlushInstructionCache(GetCurrentProcess(), f, 8);
+        if (got != oldq) return 0;                                                     // changed under us: leave it (the trampoline stays unused)
+        logf_("par/fps: %s hooked (%d prologue bytes moved to a trampoline at %p)", what, n, (void*)tramp);
+        return 1;
+    }
+    logf_("par/fps: %s prologue not understood (%02X %02X %02X %02X %02X %02X) - trying its vtable slot", what, f[0], f[1], f[2], f[3], f[4], f[5]);
     return 0;
+}
+
+// Fallback when hook_function does not understand the prologue (suggested and first tested by jfmherokiller on GitHub): swap the method's slot in
+// the object's vtable, if that vtable is a static one inside the module, i.e. one table shared by every object of the class, so the game's own
+// device / swap chain goes through it too.  DXVK is built with GCC/MinGW and its COM vtables are ordinary C++ vtables in d3d9.dll / dxgi.dll's
+// read-only data.  One aligned 4-byte compare-exchange; no code is rewritten.  Microsoft's d3d9 gives each device its own heap copy of the vtable,
+// which is refused here (patching it would only catch the dummy object); its Present is hot-patchable anyway.  Calls that bypass the vtable are
+// not seen, which is why the code hooks above come first.
+static int hook_vtable_slot(void** vt, int slot, const char* mod, void* hook, const char* what, void** orig_out)
+{
+    DWORD old; void* cur = vt[slot];
+    if (!in_module(mod, (void*)vt) || !in_module(mod, (void*)&vt[slot])) {
+        logf_("par/fps: %s vtable at %p is not inside %s - FPS not available through it", what, (void*)vt, mod);
+        return 0;
+    }
+    if (cur == hook) return 1;
+    if (!VirtualProtect(&vt[slot], sizeof(void*), PAGE_READWRITE, &old)) return 0;
+    *orig_out = cur;                                                                   // set BEFORE the hook goes live
+    MemoryBarrier();
+    void* prev = InterlockedCompareExchangePointer(&vt[slot], hook, cur);
+    VirtualProtect(&vt[slot], sizeof(void*), old, &old);
+    if (prev != cur) return 0;
+    logf_("par/fps: %s hooked (vtable slot %d of the shared %s vtable at %p, original %p)", what, slot, mod, (void*)vt, cur);
+    return 1;
 }
 
 static HWND make_window(void)
@@ -257,7 +326,8 @@ static int hook_d3d9(void)
         if (SUCCEEDED(hr) && dev) {
             void** dvt = *(void***)dev;
             if (in_module("d3d9.dll", dvt[17])) {
-                ok = hook_function((unsigned char*)dvt[17], (void*)hook_present9, "IDirect3DDevice9::Present", (void**)&g_present9);
+                ok = hook_function((unsigned char*)dvt[17], (void*)hook_present9, "IDirect3DDevice9::Present", (void**)&g_present9)
+                  || hook_vtable_slot(dvt, 17, "d3d9.dll", (void*)hook_present9, "IDirect3DDevice9::Present", (void**)&g_present9);
             } else logf_("par/fps: D3D9 Present (%p) is not inside d3d9.dll - not hooked", dvt[17]);
             ((Release_t)dvt[2])(dev);
         } else logf_("par/fps: could not create a dummy D3D9 device (hr=%08lX)", (unsigned long)hr);
@@ -282,7 +352,8 @@ static int hook_dxgi(void)
         if (SUCCEEDED(hr) && sc) {
             void** vt = *(void***)sc;
             if (in_module("dxgi.dll", vt[8])) {
-                ok = hook_function((unsigned char*)vt[8], (void*)hook_presentdxgi, "IDXGISwapChain::Present", (void**)&g_presentdxgi);
+                ok = hook_function((unsigned char*)vt[8], (void*)hook_presentdxgi, "IDXGISwapChain::Present", (void**)&g_presentdxgi)
+                  || hook_vtable_slot(vt, 8, "dxgi.dll", (void*)hook_presentdxgi, "IDXGISwapChain::Present", (void**)&g_presentdxgi);
             } else logf_("par/fps: DXGI Present (%p) is not inside dxgi.dll - not hooked", vt[8]);
             IDXGISwapChain_Release(sc);
             if (ctx) ID3D11DeviceContext_Release(ctx);
@@ -290,6 +361,27 @@ static int hook_dxgi(void)
         } else logf_("par/fps: could not create a dummy DXGI swap chain (hr=%08lX)", (unsigned long)hr);
     } __except (EXCEPTION_EXECUTE_HANDLER) { logf_("par/fps: exception %08lX while hooking DXGI - skipped", GetExceptionCode()); ok = 0; }
     if (w) DestroyWindow(w);
+    return ok;
+}
+
+// ---- OpenGL (Darkest of Days): frames counted at gdi32's SwapBuffers, which is a jmp [import] stub into gdi32full.dll; the function it reaches is hooked.
+// Nothing is drawn (the overlay draws with Direct3D only).
+typedef BOOL (WINAPI *SwapBuffers_t)(HDC dc);
+static SwapBuffers_t g_swapbuffers;
+static BOOL WINAPI hook_swapbuffers(HDC dc)
+{
+    par_ctl_frame((unsigned)(size_t)dc);
+    return g_swapbuffers(dc);
+}
+static int hook_gl(void)
+{
+    int ok = 0;
+    __try {
+        HMODULE m = GetModuleHandleA("gdi32.dll"); unsigned char* f = m ? (unsigned char*)GetProcAddress(m, "SwapBuffers") : NULL;
+        if (!f) return 0;
+        if (f[0] == 0xFF && f[1] == 0x25) f = **(unsigned char***)(f + 2);       // jmp dword ptr [import]
+        ok = hook_function(f, (void*)hook_swapbuffers, "SwapBuffers", (void**)&g_swapbuffers);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf_("par/fps: exception %08lX while hooking SwapBuffers - skipped", GetExceptionCode()); ok = 0; }
     return ok;
 }
 
@@ -308,12 +400,13 @@ static void hook_failed(const char* why)
 
 static DWORD WINAPI fps_thread(LPVOID unused)
 {
-    DWORD seen9 = 0, seenx = 0; int did9 = 0, didx = 0;
+    DWORD seen9 = 0, seenx = 0, seengl = 0; int did9 = 0, didx = 0, didgl = 0;
     for (;;) {
         Sleep(100);
         g_ctl->clock_ms = par_ctl_now_ms();
-        par_prof_poll(g_ctl->dir, par_is_283() || g_ctl->game == PC_GAME_ARKHAM_CITY ? 1 : g_ctl->game == PC_GAME_CRYO ? 2 : 0);   // 2.8.4 keeps the 2.8.3 scene slots (checked against the SDK headers)
+        par_prof_poll(g_ctl->dir, par_is_283() || g_ctl->game == PC_GAME_ARKHAM_CITY || g_ctl->game == PC_GAME_ALICE ? 1 : g_ctl->game == PC_GAME_CRYO ? 2 : 0);   // 2.8.4 keeps the 2.8.3 scene slots (checked against the SDK headers)
         mafia_debris_poll();
+        { extern void par_apex_jet_poll(void); par_apex_jet_poll(); }    // hooks APEX's jet field sampler once the game has loaded it (par_apex_jet.c)
         { extern void par_273_timing_poll(void); par_273_timing_poll(); }
         par_overlay_tick();                                              // re-renders the overlay card when it is due (does nothing while the overlay is off)
         if (g_nofps) continue;
@@ -324,6 +417,15 @@ static DWORD WINAPI fps_thread(LPVOID unused)
                 did9 = 1;
                 if (hook_d3d9()) g_ctl->fps_state |= 1;
                 else hook_failed("the Direct3D 9 Present hook could not be installed (see the par/fps lines)");
+            }
+        }
+        // OpenGL only in a process without Direct3D (Direct3D games can load opengl32.dll too), 6 s after it loaded opengl32.dll
+        if (!didgl && GetModuleHandleA("opengl32.dll") && !GetModuleHandleA("d3d9.dll") && !GetModuleHandleA("dxgi.dll")) {
+            if (!seengl) seengl = now;
+            if (now - seengl > 6000) {
+                didgl = 1;
+                if (hook_gl()) { g_ctl->fps_state |= 256; par_overlay_unavailable(PC_OVL_NO_API, "this game renders with OpenGL; the overlay draws with Direct3D only"); }
+                else hook_failed("the SwapBuffers hook could not be installed (see the par/fps lines)");
             }
         }
         if (!didx && GetModuleHandleA("dxgi.dll") && (GetModuleHandleA("d3d11.dll") || GetModuleHandleA("d3d10.dll") || GetModuleHandleA("d3d10_1.dll"))) {

@@ -29,6 +29,8 @@
 // naming the particle), the index phases in 1 per thread (each clears and scans a count row as long as the particle list); threads take chunks as they finish. Within a dynamics call the workers spin between phases
 // instead of sleeping on an event, and go back to sleep after the force pass. The force pass's first loop (zero forces, pressure) runs per particle right
 // after its density is stored, with the same instructions. None of this changes what is computed or in which order for any particle.
+// The caller waits until the tasks of a phase are done, not until every worker has reported: a worker without a task may still be asleep, or have no CPU to
+// run on (take_task). cryo_water_test.c compares the passes with the original DLL and tests the hand-over of the tasks.
 #include <windows.h>
 #include <intrin.h>
 #include <stdio.h>
@@ -279,7 +281,8 @@ static void ph_sum_up(unsigned c)                                      // every 
 typedef void (*phase_fn)(unsigned c);
 typedef struct Worker { HANDLE th, go; int slot; LONG seen; volatile LONG sleeping; } Worker;
 static Worker g_wk[DY_MAXW]; static int g_nw;
-static phase_fn volatile g_phase; static volatile LONG g_next, g_gen, g_ndone, g_hold; static unsigned volatile g_ntask; static int volatile g_nhelp;
+static phase_fn volatile g_phase; static volatile LONG g_gen, g_ndone, g_hold; static int volatile g_nhelp;
+static volatile LONGLONG g_work;                                       // the current phase: its number << 32 | its tasks << 16 | the next task to take
 static unsigned short g_cw; static unsigned g_csr;
 static int g_ncpu = 64;                                                // logical processors (set at install)
 // balance measurement (PXPAR_DYNTIME=1): per phase the wall time, the threads' mean and largest time inside tasks
@@ -287,15 +290,31 @@ static int g_ncpu = 64;                                                // logica
 static const char* const g_phname[DY_NPH] = { "weights", "sums", "starts", "fill", "sum_up", "fpre", "force", "integ" };
 static double g_busy_t[DY_MAXW], g_first_t[DY_MAXW], g_fin_t[DY_MAXW], g_ps_fin[DY_NPH], g_ps_cfin[DY_NPH], g_ps_wall[DY_NPH], g_ps_mean[DY_NPH], g_ps_max[DY_NPH], g_ps_n[DY_NPH], g_ps_late[DY_NPH];
 static LARGE_INTEGER g_ph_t0;
+// Takes one task of the current phase, or returns -1. The phase number, the task count and the next task are one 64-bit value, so a worker that comes late
+// can only get a task of the phase that is running now, and each task goes to one thread. A phase ends when all its tasks are done, so while a thread holds
+// a task, g_phase and the data of the call stay as they are. A worker without a task touches neither, and the caller doesn't wait for it.
+static int take_task(unsigned* gen)
+{
+    LONGLONG s = InterlockedCompareExchange64(&g_work, 0, 0);
+    for (;;) {
+        unsigned lo = (unsigned)s, i = lo & 0xFFFF; if (i >= lo >> 16) return -1;
+        LONGLONG was = InterlockedCompareExchange64(&g_work, s + 1, s);
+        if (was == s) { *gen = (unsigned)((unsigned long long)s >> 32); return (int)i; }
+        s = was;
+    }
+}
 static void run_phase(int slot)
 {
+    unsigned gen, last = 0;                                             // phase numbers start at 1
     for (;;) {
-        LONG i = InterlockedIncrement(&g_next) - 1; if ((unsigned)i >= g_ntask) break;
+        int i = take_task(&gen); if (i < 0) break;
+        if (slot && gen != last) { unsigned short cw = g_cw; __asm { fldcw cw } _mm_setcsr(g_csr); last = gen; }   // the caller's, for this phase
         if (g_time == 1) { LARGE_INTEGER a, b; QueryPerformanceCounter(&a); if (g_first_t[slot] < 0) g_first_t[slot] = (double)(a.QuadPart - g_ph_t0.QuadPart) / g_qpf;
-                           g_phase((unsigned)i); QueryPerformanceCounter(&b); g_busy_t[slot] += (double)(b.QuadPart - a.QuadPart) / g_qpf; }
+                           g_phase((unsigned)i); QueryPerformanceCounter(&b); g_busy_t[slot] += (double)(b.QuadPart - a.QuadPart) / g_qpf;
+                           g_fin_t[slot] = (double)(b.QuadPart - g_ph_t0.QuadPart) / g_qpf; }
         else g_phase((unsigned)i);
+        InterlockedIncrement(&g_ndone);
     }
-    if (g_time == 1) { LARGE_INTEGER b; QueryPerformanceCounter(&b); g_fin_t[slot] = (double)(b.QuadPart - g_ph_t0.QuadPart) / g_qpf; }
 }
 // A phase starts when g_gen changes. While g_hold is set (inside a dynamics call) a worker spins for it, at most DY_SPIN ticks; otherwise it sleeps on its
 // event. sleeping / g_gen are written with full barriers on both sides, so the caller sees a sleeping worker or the worker sees the new phase.
@@ -316,9 +335,7 @@ static DWORD WINAPI worker_main(LPVOID p)
         }
         seen = g_gen;
         if (w->slot > g_nhelp) continue;
-        { unsigned short cw = g_cw; __asm { fldcw cw } _mm_setcsr(g_csr); }
         run_phase(w->slot);
-        InterlockedIncrement(&g_ndone);
     }
 }
 static void ensure_pool(int helpers)
@@ -333,12 +350,13 @@ static void ensure_pool(int helpers)
 }
 static void phase(phase_fn f, int helpers, int id, unsigned ntask)
 {
-    LARGE_INTEGER a, b; if (g_time == 1) { for (int i = 0; i <= helpers; ++i) { g_busy_t[i] = 0; g_first_t[i] = -1; } QueryPerformanceCounter(&a); g_ph_t0 = a; }
-    g_phase = f; g_ntask = ntask; g_next = 0; g_ndone = 0; g_nhelp = helpers; g_hold = helpers < g_ncpu;   // no spinning with more threads than CPUs
+    LARGE_INTEGER a, b; if (g_time == 1) { for (int i = 0; i <= helpers; ++i) { g_busy_t[i] = 0; g_first_t[i] = -1; g_fin_t[i] = 0; } QueryPerformanceCounter(&a); g_ph_t0 = a; }
+    g_phase = f; g_ndone = 0; g_nhelp = helpers; g_hold = helpers < g_ncpu;   // no spinning with more threads than CPUs
+    { static unsigned num; if (!++num) ++num; InterlockedExchange64(&g_work, (LONGLONG)(((unsigned long long)num << 32) | (ntask << 16))); }
     InterlockedIncrement(&g_gen);
     for (int i = 0; i < helpers; ++i) if (g_wk[i].sleeping) SetEvent(g_wk[i].go);
     run_phase(0);
-    for (unsigned spins = 0; g_ndone < helpers; ++spins) { _mm_pause(); if (spins > 20000) SwitchToThread(); }
+    for (unsigned spins = 0; (unsigned)g_ndone < ntask; ++spins) { _mm_pause(); if (spins > 20000) SwitchToThread(); }
     if (g_time == 1) {
         QueryPerformanceCounter(&b); double sum = 0, mx = 0; for (int i = 0; i <= helpers; ++i) { sum += g_busy_t[i]; if (g_busy_t[i] > mx) mx = g_busy_t[i]; }
         g_ps_wall[id] += (double)(b.QuadPart - a.QuadPart) / g_qpf; g_ps_mean[id] += sum / (helpers + 1); g_ps_max[id] += mx; g_ps_n[id] += 1;
@@ -1012,11 +1030,11 @@ static int run_force(const unsigned char* fl, Parts* parts, Nbr* nbr)
     int threads = g_ctl->threads; if (threads > DY_MAXW) threads = DY_MAXW;
     int helpers = threads - 1; ensure_pool(helpers); if (helpers > g_nw) helpers = g_nw;
     g_fl = fl; g_pdata = parts->data;
-    { float k1, k2;
+    { float fk1, fk2;                                        // not k1/k2: clang reads those as AVX-512 mask registers inside __asm
       __asm { mov ecx, fl
               fld dword ptr [ecx+48h]
               fmul dword ptr [ecx+5Ch]
-              fstp k1
+              fstp fk1
               cmp g_57, 0
               jne k2_57
               fld dword ptr [ecx+4Ch]
@@ -1028,8 +1046,8 @@ static int run_force(const unsigned char* fl, Parts* parts, Nbr* nbr)
               fmul dword ptr [ecx+5Ch]
               fmul dword ptr [ecx+4Ch]
         k2done:
-              fstp k2 }
-      g_K1 = k1; g_K2 = k2; }
+              fstp fk2 }
+      g_K1 = fk1; g_K2 = fk2; }
     if (!fused) phase(ph_fpre, helpers, 5, g_m);
     phase(ph_force, helpers, 6, g_m);
     return 1;
@@ -1284,7 +1302,7 @@ static void di_install(unsigned char* base, const char* dir)
     static const unsigned char s_loop[] = { 0xD9, 0x41, 0x20, 0x0F, 0xB7, 0xD6, 0xD9, 0x41, 0x24 };   // 0x28638D: fld [ecx+20h] ; movzx edx,si ; fld [ecx+24h]
     // 2.7.3.57 (frame pointer: everything 3 bytes later at the start): the same operations; its speed is |v|^2 = (vy^2 + vx^2) + vz^2 where 2.7.3.50 has
     // (vx^2 + vy^2) + vz^2, the same value (an add of two values is exact under exchange), so integ_range serves both
-    int b57 = par_273_build() == PAR_273_57;
+    int b57 = par_273_fp();
     unsigned o_fn = b57 ? 3 : 0, o_loop = b57 ? 0x31 : 0x2D, o_sqrt = b57 ? 0xE1 : 0xDB, o_ret = b57 ? 0x11C : 0x117;
     if (site[0] != 0xE8 || DI_SITE + 5 + *(int*)(site + 1) != DI_FN || memcmp(base + DI_FN + o_fn, s_fn, sizeof(s_fn)) || memcmp(base + DI_FN + o_loop, s_loop, sizeof(s_loop))
         || base[DI_FN + o_sqrt] != 0xD9 || base[DI_FN + o_sqrt + 1] != 0xFA || base[DI_FN + o_ret] != 0xC2 || base[DI_FN + o_ret + 1] != 0x04) {     // fsqrt ; ret 4
@@ -1385,7 +1403,7 @@ void par_273_dyn_install(unsigned char* base, const char* dir)
     0xDD, 0xDA, 0xDD, 0xD8, 0xDD, 0xD8, 0xE9, 0x7C, 0xFF, 0xFF, 0xFF
     };
     unsigned char* site = base + DY_SITE; unsigned char* fsite = base + DF_SITE;
-    g_57 = par_273_build() == PAR_273_57;
+    g_57 = par_273_fp();
     const unsigned char* ds = g_57 ? sig57 : sig; size_t dn = g_57 ? sizeof(sig57) : sizeof(sig);
     const unsigned char* fs = g_57 ? fsig57 : fsig; size_t fn = g_57 ? sizeof(fsig57) : sizeof(fsig);
     if (memcmp(base + DY_FN, ds, dn) || site[0] != 0xE8 || DY_SITE + 5 + *(int*)(site + 1) != DY_FN

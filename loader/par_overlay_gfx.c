@@ -15,7 +15,6 @@
 #include "par_ctl.h"
 #include "par_overlay.h"
 #include "par_overlay_gfx.h"
-#include "par_load.h"
 #include "par_overlay_state.h"
 #include "par_shortcuts.h"
 #include <stdio.h>
@@ -33,7 +32,7 @@ C_ASSERT(offsetof(OvlFrame, ms) == offsetof(ParFrame, ms));
 C_ASSERT(offsetof(OvlFrame, t_ms) == offsetof(ParFrame, t_ms));
 C_ASSERT(offsetof(OvlFrame, flags) == offsetof(ParFrame, flags));
 C_ASSERT(OVL_KEY_PREV == PK_PREV && OVL_KEY_DETAILS == PK_DETAILS && OVL_KEY_TOGGLE == PK_TOGGLE && OVL_KEY_MOVE == PK_POSITION && OVL_KEY_RISE == PK_RISE && OVL_KEY_CANCEL == PK_CANCEL && OVL_KEY_RIGHT == PK_RIGHT && OVL_KEY_COUNT == PK_COUNT);
-C_ASSERT(OVL_GAME_METRO == PC_GAME_METRO && OVL_GAME_BL2 == PC_GAME_BL2 && OVL_GAME_ARKHAM == PC_GAME_ARKHAM && OVL_GAME_MIRRORS == PC_GAME_MIRRORS && OVL_GAME_CRYO == PC_GAME_CRYO && OVL_GAME_MAFIA == PC_GAME_MAFIA && OVL_GAME_ARKHAM_CITY == PC_GAME_ARKHAM_CITY);
+C_ASSERT(OVL_GAME_METRO == PC_GAME_METRO && OVL_GAME_BL2 == PC_GAME_BL2 && OVL_GAME_ARKHAM == PC_GAME_ARKHAM && OVL_GAME_MIRRORS == PC_GAME_MIRRORS && OVL_GAME_CRYO == PC_GAME_CRYO && OVL_GAME_MAFIA == PC_GAME_MAFIA && OVL_GAME_ARKHAM_CITY == PC_GAME_ARKHAM_CITY && OVL_GAME_BUREAU == PC_GAME_BUREAU && OVL_GAME_ALICE == PC_GAME_ALICE && OVL_GAME_DARKEST == PC_GAME_DARKEST && OVL_GAME_TPS == PC_GAME_TPS);
 
 // ================================================================================================ configuration
 #define MAX_FAILS 30                             // Direct3D failures without a successful draw in between before the overlay gives up
@@ -241,22 +240,21 @@ static int sample_cores(float* load)
     return n;
 }
 
-// Measured stage time per presented frame, weighted by recent parallel, small
-// and Off call counts. Missing timing is unknown, not evidence of idle physics.
+// Measured stage time per presented frame over the last second: what the calls really took (par_ctl_totals), in every mode.
 static int physx_per_frame(const ParCtl* c, double* wall_pf, double* work_pf)
 {
-    static DWORD snap_t; static unsigned snap_par, snap_small, snap_off, snap_frames;
+    static DWORD snap_t; static double snap_wall, snap_work; static unsigned snap_frames;
     static int have, known, enabled; static double wall = -1, work = -1;
-    DWORD now = GetTickCount();
-    unsigned par=c->calls_par, small_calls=c->calls_small, off=c->calls_off, frames=c->frames_total;
+    DWORD now = GetTickCount(); unsigned frames = c->frames_total; double tw, tk;
+    par_ctl_totals(&tw, &tk);
     if (!have || enabled != (int)c->enabled) {
         have=1; known=0; enabled=(int)c->enabled;
-        snap_t=now; snap_par=par; snap_small=small_calls; snap_off=off; snap_frames=frames;
+        snap_t=now; snap_wall=tw; snap_work=tk; snap_frames=frames;
     }
     if ((DWORD)(now-snap_t) >= 1000) {
-        known=par_load_estimate(par-snap_par,small_calls-snap_small,off-snap_off,frames-snap_frames,
-            c->avg_par_ms,c->avg_small_ms,c->avg_off_ms,c->avg_speedup,&wall,&work);
-        snap_t=now; snap_par=par; snap_small=small_calls; snap_off=off; snap_frames=frames;
+        known = frames != snap_frames;
+        if (known) { wall = (tw - snap_wall) / (frames - snap_frames); work = (tk - snap_work) / (frames - snap_frames); }
+        snap_t=now; snap_wall=tw; snap_work=tk; snap_frames=frames;
     }
     *wall_pf=known?wall:-1; *work_pf=known?work:-1;
     return known;
