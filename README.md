@@ -78,7 +78,7 @@ UnhobbleX only patches PhysX builds it recognizes. Unsupported builds are left u
 | Batman: Arkham Asylum GOTY (Steam) | Particle/fluid collision and cloth. Uses the bundled PhysX. |
 | Batman: Arkham City GOTY (Steam) | Particle/fluid collision, SPH, and cloth. UnhobbleX+ simplifies dense smoke and lowers cloth update rate (experimental). |
 | The Bureau: XCOM Declassified (Steam) | Particle/fluid collision, SPH, and APEX particle effects. Set up from the Linux panel; not tested on Windows yet. |
-| Borderlands: The Pre-Sequel (Steam) | Particle/fluid collision and SPH. The Windows build only, under Proton on Linux (Steam installs the native Linux build unless a Proton version is chosen). Set up from the Linux panel; not tested on Windows yet. |
+| Borderlands: The Pre-Sequel (Steam) | Particle/fluid collision and SPH. The Windows build only, under Proton on Linux (Steam installs the native Linux build unless a Proton version is chosen). On Windows (Ryzen 9 5950X, Radeon RX 7900 XTX, 2560×1440, PhysX Ultra), the heaviest fights ran at 40-74 fps in Original PhysX against 102-165 in UnhobbleX (same area, not the same moment). |
 | Alice: Madness Returns (EA app) | Particle/fluid collision and SPH (the ink and the shards), not the cloth. Set up from the Linux panel; the game is not tested on Windows yet, and the Steam version not at all. |
 | Mafia II Classic (Steam) | Particles and cloth on the bundled 2010 PhysX build. |
 | Mafia II Public Demo (Steam) | Same 2010 PhysX build as Mafia II Classic. |
