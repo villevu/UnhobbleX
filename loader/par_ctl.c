@@ -45,10 +45,33 @@ static LONGLONG g_freq, g_t0;               // shared clock epoch of the frame r
 static ParCtl g_local;                     // fallback if the named mapping cannot be created
 ParCtl* g_ctl = &g_local;
 
+// Under Wine (Proton) the block is also a file, Z:\dev\shm\UnhobbleX\PhysXParCtl_<pid>, so the native Linux panel (tools/linux) can map the same memory: a Linux
+// program cannot open a Windows named mapping.  The mapping keeps its name, so a Windows panel inside the same prefix still finds it.  The file goes away when the game ends
+// (delete on close; wineserver closes the handle even after a crash).  PXPAR_NO_SHM=1 keeps the old memory-only block.  On Windows nothing changes.
+static HANDLE par_ctl_wine_file(const char* name)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    char value[8];
+    if (!nt || !GetProcAddress(nt, "wine_get_version")) return INVALID_HANDLE_VALUE;
+    if (GetEnvironmentVariableA("PXPAR_NO_SHM", value, sizeof(value)) && value[0] == '1') return INVALID_HANDLE_VALUE;
+    if (GetFileAttributesA("Z:\\dev\\shm") == INVALID_FILE_ATTRIBUTES) return INVALID_HANDLE_VALUE;
+    CreateDirectoryA("Z:\\dev\\shm\\UnhobbleX", NULL);
+    char path[MAX_PATH]; snprintf(path, sizeof(path), "Z:\\dev\\shm\\UnhobbleX\\%s", name);
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (f == INVALID_HANDLE_VALUE) { logf_("par: could not create %s (error %lu) - the Linux panel cannot connect", path, GetLastError()); return f; }
+    LARGE_INTEGER size; size.QuadPart = PARCTL_SIZE;
+    if (!SetFilePointerEx(f, size, NULL, FILE_BEGIN) || !SetEndOfFile(f)) { CloseHandle(f); return INVALID_HANDLE_VALUE; }
+    logf_("par: control block shared with Linux as /dev/shm/UnhobbleX/%s", name);
+    return f;
+}
+
 void par_ctl_init(int enabled, int threads, int log_stats, const char* dir)
 {
     char name[64]; snprintf(name, sizeof(name), "PhysXParCtl_%lu", GetCurrentProcessId());
-    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, PARCTL_SIZE, name);
+    HANDLE file = par_ctl_wine_file(name);
+    HANDLE h = CreateFileMappingA(file, NULL, PAGE_READWRITE, 0, PARCTL_SIZE, name);
+    if (!h && file != INVALID_HANDLE_VALUE) { CloseHandle(file); h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, PARCTL_SIZE, name); }
     ParCtl* c = h ? (ParCtl*)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, PARCTL_SIZE) : NULL;
     if (!c) { logf_("par: could not create control block %s (error %lu) - live control unavailable", name, GetLastError()); c = &g_local; }
     memset(c, 0, sizeof(ParCtl));
@@ -74,6 +97,13 @@ void par_ctl_init(int enabled, int threads, int log_stats, const char* dir)
 
 void par_ctl_set_game(unsigned game) { g_ctl->game = game; g_ctl->hook_ok = 1; }
 
+// Stage calls can end on several threads at once (the fluid stage on PhysX's thread, APEX field samplers on APEX's): one short lock for the statistics.
+static volatile LONG g_stat_lock;
+static double g_total_wall, g_total_work;
+static void stat_lock(void) { while (_InterlockedCompareExchange(&g_stat_lock, 1, 0)) SwitchToThread(); }
+static void stat_unlock(void) { _InterlockedExchange(&g_stat_lock, 0); }
+void par_ctl_totals(double* wall_ms, double* work_ms) { stat_lock(); *wall_ms = g_total_wall; *work_ms = g_total_work; stat_unlock(); }
+
 static void ema(float* v, double x, double a) { *v = (*v == 0.0f) ? (float)x : (float)(*v * (1.0 - a) + x * a); }
 
 // The first step of this process that really ran on several threads: unhobblex_working.txt next to the loader says so ("<pid> <local time> game <id>"),
@@ -93,26 +123,43 @@ void par_ctl_push(unsigned flags, double ms)
 {
     ParCtl* c = g_ctl;
     if (flags == PC_FLAG_PAR) par_ctl_mark_working();
+    stat_lock();
+    g_total_wall += ms; if (flags != PC_FLAG_PAR) g_total_work += ms;          // (a parallel step's work: par_ctl_last_parallel)
     unsigned i = c->hist_total % PARCTL_HIST;
     c->hist[i].ms = (float)ms; c->hist[i].flags = flags;
     c->hist_total++;
     if (flags == PC_FLAG_PAR) { c->calls_par++; ema(&c->avg_par_ms, ms, 0.02); if ((float)ms > c->peak_wall_ms) c->peak_wall_ms = (float)ms; }
     else if (flags == PC_FLAG_OFF) { c->calls_off++; ema(&c->avg_off_ms, ms, 0.02); if ((float)ms > c->peak_work_ms) c->peak_work_ms = (float)ms; }
     else { c->calls_small++; ema(&c->avg_small_ms, ms, 0.02); }
+    stat_unlock();
 }
 
 void par_ctl_last_parallel(unsigned packets, unsigned particles, unsigned tasks, unsigned woken,
                            double wall_ms, double work_ms, double maxthr_ms, double pred_ms, int threads)
 {
-    ParCtl* c = g_ctl;
-    c->last_packets = packets; c->last_particles = particles; c->last_tasks = tasks; c->last_woken = woken;
-    c->last_kind = 0;
-    c->last_wall_ms = (float)wall_ms; c->last_work_ms = (float)work_ms; c->last_maxthr_ms = (float)maxthr_ms; c->last_pred_ms = (float)pred_ms;
+    par_ctl_last_parallel_kind(0, packets, particles, tasks, woken, wall_ms, work_ms, maxthr_ms, pred_ms, threads);
+}
+
+void par_ctl_last_parallel_kind(unsigned kind, unsigned packets, unsigned particles, unsigned tasks, unsigned woken,
+                                double wall_ms, double work_ms, double maxthr_ms, double pred_ms, int threads)
+{
+    static DWORD sampler_t;
+    ParCtl* c = g_ctl; DWORD now = GetTickCount();
+    stat_lock();
+    g_total_work += work_ms > wall_ms ? work_ms : wall_ms;
+    // "Last step" stays on the bigger of the two when a game runs fluid steps and field samplers side by side, or it would flip between them every frame.
+    if (kind != 0 || c->last_kind != 2 || (float)work_ms >= c->last_work_ms || (DWORD)(now - sampler_t) > 1000) {
+        c->last_packets = packets; c->last_particles = particles; c->last_tasks = tasks; c->last_woken = woken;
+        c->last_kind = kind;
+        c->last_wall_ms = (float)wall_ms; c->last_work_ms = (float)work_ms; c->last_maxthr_ms = (float)maxthr_ms; c->last_pred_ms = (float)pred_ms;
+        if (kind == 2) sampler_t = now;
+    }
     if (wall_ms > 0.0) {
         ema(&c->avg_speedup, work_ms / wall_ms, 0.02);
         ema(&c->avg_eff, 100.0 * work_ms / (wall_ms * (threads > 0 ? threads : 1)), 0.02);
     }
     if ((float)work_ms > c->peak_work_ms) c->peak_work_ms = (float)work_ms;
+    stat_unlock();
 }
 
 void par_ctl_fluid(unsigned method, unsigned flags)

@@ -81,12 +81,18 @@ static void dx_finish(void)
 
 // Finds the swap chain's device and its back buffer 0, and reads the buffer's size, format and sample count.  Direct3D 10 is asked first: on current Windows a
 // Direct3D 10 device also answers as a Direct3D 11 device (seen with fpstest -Mode d3d10: the card drawn through that path never reached the back buffer), while a
-// Direct3D 11 device does not answer as a Direct3D 10 one.
+// Direct3D 11 device does not answer as a Direct3D 10 one, unless something made it (ID3D11Device1::CreateDeviceContextState does; seen in Batman: Arkham City on
+// Windows 10, where the card then never showed).  A real Direct3D 10 device has feature level 10.x, so one that answers as both and has 11 or more is Direct3D 11.
 // Returns 0 when that worked, -1 when a call failed (try again next frame), -2 when this swap chain cannot take the card at all (*why says why).
 static int dx_acquire(IDXGISwapChain* sc, DxBuf* b, const char** why)
 {
     DxFrame* f = &g_dx; HRESULT hr;
     hr = IDXGISwapChain_GetDevice(sc, &IID_Dev10, (void**)&f->dev10);
+    if (SUCCEEDED(hr) && f->dev10 && SUCCEEDED(IDXGISwapChain_GetDevice(sc, &IID_Dev11, (void**)&f->dev11)) && f->dev11) {
+        ID3D11Device* both = f->dev11; ID3D10Device* ten = f->dev10; int eleven = ID3D11Device_GetFeatureLevel(both) >= D3D_FEATURE_LEVEL_11_0;
+        f->dev11 = NULL; ID3D11Device_Release(both);
+        if (eleven) { f->dev10 = NULL; ID3D10Device_Release(ten); }
+    }
     if (SUCCEEDED(hr) && f->dev10) {
         D3D10_TEXTURE2D_DESC d;
         f->api = 10;

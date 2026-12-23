@@ -17,10 +17,19 @@ namespace UnhobbleX
             return Math.Max(2,Math.Min(preferred,logical));
         }
         internal static int DefaultThreadCount {get {return DefaultThreads(Environment.ProcessorCount,PhysicalCores);}}
-        // The thread count a game starts with: the CPU default, except Metro and Cryostasis, which measured best at 12 on any CPU that has them (Installer.DefaultThreads(GameDef)).
+        // The thread count a game starts with: the CPU default, except Metro and Cryostasis, which measured best at 12 on any CPU that has them (Installer.DefaultThreads(GameDef)),
+        // and Darkest of Days (DarkestOfDaysThreads).
         internal static int DefaultThreadsFor(int game,int logical,int physical) {
             if(game==GameId.Metro || game==GameId.Cryostasis)return Math.Max(2,Math.Min(12,logical));
+            if(game==GameId.DarkestOfDays)return DarkestOfDaysThreads(logical,physical);
             return DefaultThreads(logical,physical);
+        }
+        // Darkest of Days: one thread per physical core up to 8, then 1.5 per core. Measured on a Ryzen 9 5950X (benchmark level, APEX High, 2026-12-21):
+        // limited to 4 cores 4 threads 70.8 fps, 6 68.3, 8 65.1; limited to 8 cores 8 threads 103.0, 12 96.9, 16 92.7; all 16 cores 16 threads 113.2,
+        // 24 114.9, 32 107.9. The game's own main, APEX and PhysX threads need cores of their own.
+        internal static int DarkestOfDaysThreads(int logical,int physical) {
+            int cores=physical>0?physical:Math.Max(1,logical/2);
+            return Math.Max(2,Math.Min(logical,cores<=8?cores:cores*3/2));
         }
         internal static int DefaultThreadsFor(int game) {return DefaultThreadsFor(game,Environment.ProcessorCount,PhysicalCores);}
         static int DetectPhysicalCores() {

@@ -107,7 +107,7 @@ void ovs_pos_tick(void)
 void ovs_config_mode(unsigned mode) { force_mode(mode); }
 unsigned ovs_mode(void) { return LOAD(g_mode); }
 int ovs_failed(void) { return code() == PC_OVL_FAILED; }
-int ovs_inert(void) { unsigned c = code(); return c == PC_OVL_NO_DXGI || c == PC_OVL_NO_FPS || c == PC_OVL_NO_HOOK; }
+int ovs_inert(void) { unsigned c = code(); return c == PC_OVL_NO_DXGI || c == PC_OVL_NO_FPS || c == PC_OVL_NO_HOOK || c == PC_OVL_NO_API; }
 
 void ovs_toggle(void)
 {

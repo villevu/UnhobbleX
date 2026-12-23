@@ -138,6 +138,7 @@ static HMODULE load_with_common(const char* base, const char* path)
 }
 
 // Load <name> from beside this DLL, else from the pinned runtime, else from the installed runtime's \v<maj>.<min>.<fix>\ directory.
+// A file beside this DLL whose major.minor is not the requested one is passed over when a pinned copy of the requested version exists.
 // `local` = the file name to look for beside this DLL (NULL: installed runtime only).
 // The pinned runtime is UnhobbleX_PhysX\v<maj>.<min>.<fix>\ next to this DLL: the panel unpacks it from the PhysX installer that came with the game,
 // so the game gets the core its developers shipped whatever PhysX System Software is installed. That folder also holds the core's cudart DLL,
@@ -163,24 +164,57 @@ static HMODULE load_runtime(const char* name, unsigned ver, int quiet)
     }
     return NULL;
 }
+
+// The major.minor of a DLL's FileVersion as 0xMMmm, read from its version resource without running any of its code. 0: none found.
+// Not GetFileVersionInfo: that needs version.dll, a name mod loaders like to use for their own DLL in the game folder.
+static unsigned file_major_minor(const char* path)
+{
+    unsigned v = 0;
+    HMODULE m = LoadLibraryExA(path, NULL, LOAD_LIBRARY_AS_DATAFILE);
+    if (!m) return 0;
+    HRSRC r = FindResourceA(m, MAKEINTRESOURCEA(1), (LPCSTR)RT_VERSION);
+    HGLOBAL h = r ? LoadResource(m, r) : NULL;
+    const unsigned char* p = h ? (const unsigned char*)LockResource(h) : NULL;
+    if (p && SizeofResource(m, r) >= 40 + sizeof(VS_FIXEDFILEINFO)) {      // 6-byte header, L"VS_VERSION_INFO" with its zero, padded to 4
+        const VS_FIXEDFILEINFO* f = (const VS_FIXEDFILEINFO*)(p + 40);
+        if (f->dwSignature == 0xFEEF04BD) v = (HIWORD(f->dwFileVersionMS) & 0xff) << 8 | (LOWORD(f->dwFileVersionMS) & 0xff);
+    }
+    FreeLibrary(m);
+    return v;
+}
+
 static HMODULE load_module_as(const char* local, const char* name, unsigned ver)
 {
-    char path[MAX_PATH * 2];
+    char path[MAX_PATH * 2], pinned[MAX_PATH * 2];
     if (runtime_first()) {                       // GPU PhysX: NVIDIA's current runtime build (see runtime_first), else the usual order below
         HMODULE m = load_runtime(name, ver, 1);
         if (m) return m;
         if (!_stricmp(name, "PhysXCore.dll")) { m = load_updated_core(ver); if (m) return m; }   // 2.8.4: no \v folder, the core NVIDIA's own loaders find (below)
     }
+    snprintf(pinned, sizeof(pinned), "%sUnhobbleX_PhysX\\v%u.%u.%u\\%s", g_dir, ver >> 24, (ver >> 16) & 0xff, (ver >> 8) & 0xff, name);
+    int has_pinned = GetFileAttributesA(pinned) != INVALID_FILE_ATTRIBUTES;
     snprintf(path, sizeof(path), "%s%s", g_dir, local ? local : "");
-    if (local && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
-        HMODULE m = LoadLibraryA(path);
-        logf_("load %s (local) -> %p (err %lu)", path, (void*)m, GetLastError());
-        if (m) return m;
+    if (local && GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {     // Alice: Madness Returns keeps the loader in PhysXLocal and the other PhysX DLLs one folder up
+        size_t n = strlen(g_dir);
+        if (n > 11 && !_stricmp(g_dir + n - 11, "PhysXLocal\\")) snprintf(path, sizeof(path), "%.*s%s", (int)(n - 11), g_dir, local);
     }
-    snprintf(path, sizeof(path), "%sUnhobbleX_PhysX\\v%u.%u.%u\\%s", g_dir, ver >> 24, (ver >> 16) & 0xff, (ver >> 8) & 0xff, name);
-    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
-        HMODULE m = LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-        logf_("load %s (pinned) -> %p (err %lu)", path, (void*)m, GetLastError());
+    if (local && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+        // A local file of another SDK line is not what the game asked for (Crazy Machines 2 asks for 2.7.5 and has a 2.8.4 core beside it).
+        unsigned have = has_pinned ? file_major_minor(path) : 0;
+        if (have && have != ver >> 16) {
+            logf_("skip %s (local): it is version %u.%u, the game asks for %u.%u.%u and a pinned copy of that exists", path, have >> 8, have & 0xff,
+                  ver >> 24, (ver >> 16) & 0xff, (ver >> 8) & 0xff);
+        } else {
+            HMODULE m = LoadLibraryA(path);
+            if (m) logf_("load %s (local) -> %p", path, (void*)m);   // GetLastError is only meaningful when the load failed
+            else logf_("load %s (local) -> NULL (err %lu)", path, GetLastError());
+            if (m) return m;
+        }
+    }
+    if (has_pinned) {
+        HMODULE m = LoadLibraryExA(pinned, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (m) logf_("load %s (pinned) -> %p", pinned, (void*)m);
+        else logf_("load %s (pinned) -> NULL (err %lu)", pinned, GetLastError());
         if (m) return m;
     }
     { HMODULE m = load_runtime(name, ver, 0); if (m) return m; }
