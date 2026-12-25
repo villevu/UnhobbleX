@@ -111,10 +111,22 @@ void par_ctl_push(unsigned flags, double ms)
 void par_ctl_last_parallel(unsigned packets, unsigned particles, unsigned tasks, unsigned woken,
                            double wall_ms, double work_ms, double maxthr_ms, double pred_ms, int threads)
 {
-    ParCtl* c = g_ctl;
-    c->last_packets = packets; c->last_particles = particles; c->last_tasks = tasks; c->last_woken = woken;
-    c->last_kind = 0;
-    c->last_wall_ms = (float)wall_ms; c->last_work_ms = (float)work_ms; c->last_maxthr_ms = (float)maxthr_ms; c->last_pred_ms = (float)pred_ms;
+    par_ctl_last_parallel_kind(0, packets, particles, tasks, woken, wall_ms, work_ms, maxthr_ms, pred_ms, threads);
+}
+
+void par_ctl_last_parallel_kind(unsigned kind, unsigned packets, unsigned particles, unsigned tasks, unsigned woken,
+                                double wall_ms, double work_ms, double maxthr_ms, double pred_ms, int threads)
+{
+    static DWORD sampler_t;
+    ParCtl* c = g_ctl; DWORD now = GetTickCount();
+    // "Last step" stays on the bigger of the two when a game runs fluid steps and APEX work side by side (The Bureau), or it would flip between them
+    // every frame. Without APEX work (kind 2) this is the old behaviour.
+    if (kind != 0 || c->last_kind != 2 || (float)work_ms >= c->last_work_ms || (DWORD)(now - sampler_t) > 1000) {
+        c->last_packets = packets; c->last_particles = particles; c->last_tasks = tasks; c->last_woken = woken;
+        c->last_kind = kind;
+        c->last_wall_ms = (float)wall_ms; c->last_work_ms = (float)work_ms; c->last_maxthr_ms = (float)maxthr_ms; c->last_pred_ms = (float)pred_ms;
+        if (kind == 2) sampler_t = now;
+    }
     if (wall_ms > 0.0) {
         ema(&c->avg_speedup, work_ms / wall_ms, 0.02);
         ema(&c->avg_eff, 100.0 * work_ms / (wall_ms * (threads > 0 ? threads : 1)), 0.02);

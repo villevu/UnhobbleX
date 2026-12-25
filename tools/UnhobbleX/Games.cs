@@ -83,6 +83,10 @@ namespace UnhobbleX
             // its own 2.8.4 core in Binaries\Win32 (collision and SPH; docs/ARKHAM_CITY_AUDIT.md)
             new GameDef { Name = "Batman: Arkham City GOTY", SteamDir = "Batman Arkham City GOTY", Tail = @"Binaries\Win32", Exe = "BatmanAC.exe", AppId = 200260, LocalCore = true,
                           Effects = "debris, paper and smoke particles", Hint = "Launcher → Graphics → Hardware Accelerated PhysX: Normal or High" },
+            // its own 2.8.4.8 core in Binaries\Win32: Borderlands 2's code at other addresses (collision, SPH and mesh contacts; loader/par_bl2.c, par_bl2_contact.c).
+            // Its APEX 1.2.3 particle effects are threaded too (loader/par_apex_jet.c, par_apex_particles.c).
+            new GameDef { Name = "The Bureau: XCOM Declassified", SteamDir = "The Bureau", Tail = @"Binaries\Win32", Exe = "TheBureau.exe", AppId = 65930, LocalCore = true,
+                          Effects = "particle and liquid effects", Hint = "Advanced graphics options → PhysX Particles: on, with high detail" },
             // experimental: collision stage of the 2.8.0 fluid path (loader/par_280.c), opt-in, see docs/MIRRORS_EDGE_AUDIT.md
             // Steam can keep the original in PhysXLocal. Our loader goes beside the exe, leaving that copy intact.
             new GameDef { Name = "Mirror's Edge (experimental)", SteamDir = "mirrors edge", Tail = "Binaries", Exe = "MirrorsEdge.exe", AppId = 17410, SystemLoader = true, RuntimeVersion = "2.8.0",
@@ -104,6 +108,7 @@ namespace UnhobbleX
         const long CoreLastLight = Runtime283.PX2_8_3_43_SIZE;
         const long CoreAlice = 3567104; const uint CoreAliceCrc = 0xC5BC4653u;                    // Alice: Madness Returns' own 2.8.4.4 ("special\Alice2")
         const long CoreArkhamCity = 3569000; const uint CoreArkhamCityCrc = 0x0048B81Fu;          // Arkham City GOTY's own 2.8.4.6 ("special\bm2-pcpatch")
+        const long CoreBureau = 4029440; const uint CoreBureauCrc = 0xDD52B838u;                  // The Bureau: XCOM Declassified's own 2.8.4.8
         const long CoreArkham = 4113760; const uint CoreArkhamCrc = 0xE7E0E2FAu;
         const long CoreArkham58 = 5827112; const uint CoreArkham58Crc = 0xC20196E2u;                // 2.8.1.58 from PhysX 9.23.1019 (current NVIDIA drivers): collision stage only
         const long CoreArkham33 = 4543768; const uint CoreArkham33Crc = 0xAB09441Au;                // 2.8.1.33 from the PhysX 9.09.0814 that comes with the game: 2.8.1.51 moved
@@ -987,6 +992,12 @@ namespace UnhobbleX
                     if (g.Def.Exe == "AliceMadnessReturns.exe")
                     {
                         if (new FileInfo(local).Length == CoreAlice && Crc32(local) == CoreAliceCrc) { g.CoreOk = true; g.CoreText = "Verified PhysX build: particle collision and SPH threading. UnhobbleX+ offers an experimental black goo simulation."; }
+                        else g.CoreText = "Unrecognized PhysXCore.dll build. UnhobbleX will leave this game untouched." + Found(local);
+                        return;
+                    }
+                    if (g.Def.Exe == "TheBureau.exe")
+                    {
+                        if (new FileInfo(local).Length == CoreBureau && Crc32(local) == CoreBureauCrc) { g.CoreOk = true; g.CoreText = "PhysX 2.8.4.8 supported (new, little tested): particle collision, SPH and mesh-contact threading, and threaded APEX particle effects."; }
                         else g.CoreText = "Unrecognized PhysXCore.dll build. UnhobbleX will leave this game untouched." + Found(local);
                         return;
                     }

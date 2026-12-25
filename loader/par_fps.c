@@ -460,6 +460,7 @@ static DWORD WINAPI fps_thread(LPVOID unused)
         { extern void par_census_poll(const char* dir); par_census_poll(g_ctl->dir); }   // opt-in, read-only (par_census.cpp)
         { extern void par_me_ownfluid_poll(void); par_me_ownfluid_poll(); }
         mafia_debris_poll();
+        { extern void par_apex_jet_poll(void); par_apex_jet_poll(); }    // hooks APEX's jet field sampler once the game has loaded it (par_apex_jet.c)
         { extern void par_273_timing_poll(void); par_273_timing_poll(); }
         par_overlay_tick();                                              // re-renders the overlay card when it is due (does nothing while the overlay is off)
         par_ctl_fps_log_poll();                                          // optional fps log line (PXPAR_FPS_LOG)
