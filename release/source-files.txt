@@ -33,6 +33,9 @@ assets/readme/banner-light.webp
 assets/readme/panel.webp
 assets/readme/results.webp
 assets/readme/video.webp
+loader/apex_jet_test.c
+loader/apex_particles_test.c
+loader/bl2_contact_test.c
 loader/bl2_adaptive_goo.h
 loader/bl2_goo_interactions.h
 loader/bl2_liquid_pressure.h
@@ -70,10 +73,16 @@ loader/par_280.c
 loader/par_rigid.c
 loader/me_shard_sleep.h
 loader/par_283_tri.c
+loader/par_apex_jet.c
+loader/par_apex_jet.h
+loader/par_apex_jet_math.h
+loader/par_apex_particles.c
 loader/par_bench.c
 loader/par_bench.h
 loader/par_bg.c
 loader/par_bl2.c
+loader/par_bl2_contact.c
+loader/par_bl2_contact_math.h
 loader/par_bl2_liquid.cpp
 loader/par_bl2_live.c
 loader/par_bl2_live.h
@@ -96,6 +105,7 @@ loader/par_calls.c
 loader/par_calls.h
 loader/par_census.cpp
 loader/par_cloth.c
+loader/par_cpu.h
 loader/par_ctl.c
 loader/par_ctl.h
 loader/par_alice_rate.c

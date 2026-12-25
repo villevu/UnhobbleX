@@ -41,6 +41,8 @@ static const SphBuild sph_city = { 0x0C21E7, 0x0A9BC0, 0x0A9BEB, 0x0A99F0, 0x0A9
 // Alice: Madness Returns: City's RVAs moved by -0x43720 (each call site checked to reach its target; the 26 x 0x50-byte neighbour table is City's
 // byte for byte).  docs/ALICE_MADNESS_RETURNS_AUDIT.md
 static const SphBuild sph_alice = { 0x07EAC7, 0x0664A0, 0x0664CB, 0x0662D0, 0x066469, 0x06637D, 0x0656E0, 0x0663B2, 0x065440, 0x34BAC8, 0x6C };
+// The Bureau: XCOM Declassified's 2.8.4.8 core, built with BL2's compiler: BL2's passes at other addresses.
+static const SphBuild sph_bureau = { 0x0B0A17, 0x08D5E0, 0x08D60B, 0x08D410, 0x08D5A9, 0x08D4BD, 0x08C830, 0x08D4F2, 0x08C580, 0x2B3A80, 0x74 };
 #define NREC            26
 #define BBYTES          0x18A
 #define BSTRIDE         ((BBYTES + 15) & ~15)
@@ -665,7 +667,7 @@ static __declspec(naked) void thunk_cell(void)                        // replace
 // ---- install
 void par_bl2_sph_install(unsigned char* base, int stats, int game)
 {
-    const SphBuild* b = game == PC_GAME_ARKHAM_CITY ? &sph_city : game == PC_GAME_ALICE ? &sph_alice : &sph_bl2;
+    const SphBuild* b = game == PC_GAME_ARKHAM_CITY ? &sph_city : game == PC_GAME_ALICE ? &sph_alice : game == PC_GAME_BUREAU ? &sph_bureau : &sph_bl2;
     char p[MAX_PATH * 2]; snprintf(p, sizeof(p), "%spar_nosph.txt", g_ctl->dir);
     if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES || (GetEnvironmentVariableA("PXPAR_NOSPH", p, 4) && p[0] == '1')) { logf_("par/sph: disabled (par_nosph.txt / PXPAR_NOSPH)"); return; }
     g_stats = stats; g_nosplit = 1;                                          // splitting a cell into per-list tasks is correct (hash-verified) but gained almost nothing: opt-in with PXPAR_SPHSPLIT=1
