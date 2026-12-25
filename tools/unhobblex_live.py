@@ -79,25 +79,59 @@ if os.name == "nt":
 else:
     import fcntl
 
+    def private(info):
+        return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+
     def runtime_dir():
         directory = Path(os.environ.get("PXPAR_LIVE_DIR") or os.environ.get("XDG_RUNTIME_DIR")
                          or f"/run/user/{os.getuid()}")
-        info = directory.lstat()
-        if (not directory.is_absolute() or not stat.S_ISDIR(info.st_mode)
-                or info.st_uid != os.getuid() or info.st_mode & 0o077):
+        if not directory.is_absolute() or not private(directory.lstat()):
             raise LiveError("runtime directory must be private and owned by the current user")
         return directory
 
+    def runtime_dirs():
+        # Steam runs Proton games in its Linux runtime container, which has its
+        # own /run/user/<uid>. Without PXPAR_LIVE_DIR, also look in the same
+        # directory of this user's containers, through /proc/<pid>/root.
+        own = runtime_dir()
+        yield own
+        if os.environ.get("PXPAR_LIVE_DIR"):
+            return
+        info = own.stat()
+        seen = {(info.st_dev, info.st_ino)}
+        relative = own.relative_to("/")
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit():
+                continue
+            directory = proc / "root" / relative
+            try:
+                if proc.stat().st_uid != os.getuid():
+                    continue
+                info = directory.lstat()
+            except OSError:
+                continue
+            if (info.st_dev, info.st_ino) not in seen and private(info):
+                seen.add((info.st_dev, info.st_ino))
+                yield directory
+
     def candidates():
-        for path in runtime_dir().glob(PREFIX + "*.shm"):
-            session = path.name[len(PREFIX):-4]
-            match = SESSION.fullmatch(session)
-            if match:
-                yield int(match[1]), session
+        for directory in runtime_dirs():
+            for path in directory.glob(PREFIX + "*.shm"):
+                session = path.name[len(PREFIX):-4]
+                match = SESSION.fullmatch(session)
+                if match:
+                    yield int(match[1]), session
+
+    def session_path(session):
+        name = PREFIX + session + ".shm"
+        for directory in runtime_dirs():
+            if os.path.lexists(directory / name):
+                return directory / name
+        return runtime_dir() / name
 
     @contextlib.contextmanager
     def mapping(pid, session, write):
-        path = runtime_dir() / (PREFIX + session + ".shm")
+        path = session_path(session)
         fd = os.open(path, os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY))
         try:
             info = os.fstat(fd)

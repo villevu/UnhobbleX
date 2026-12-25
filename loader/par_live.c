@@ -31,6 +31,29 @@ static HANDLE windows_mapping(DWORD pid)
     return mapping;
 }
 
+// Wine does not pass XDG_RUNTIME_DIR to Windows programs (Wine 12 drops it, as
+// it drops HOME). Like the client, fall back to /run/user/<uid>. The
+// uid is the first one on the Uid line of /proc/self/status: Wine opens files in
+// wineserver, which runs as the same user as the game.
+static DWORD wine_uid_dir(char* dir, DWORD size)
+{
+    char text[1024];
+    DWORD got = 0;
+    HANDLE f = CreateFileA("Z:\\proc\\self\\status", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    BOOL ok = ReadFile(f, text, sizeof(text) - 1, &got, NULL);
+    CloseHandle(f);
+    if (!ok) return 0;
+    text[got] = 0;
+    const char* uid = strstr(text, "\nUid:\t");
+    if (!uid) return 0;
+    uid += 6;
+    size_t digits = strspn(uid, "0123456789");
+    if (!digits || digits > 10) return 0;
+    int n = snprintf(dir, size, "/run/user/%.*s", (int)digits, uid);
+    return n > 0 && (DWORD)n < size ? (DWORD)n : 0;
+}
+
 // A Wine section name isn't visible to native clients. Back an unnamed section
 // with a new file in the user's runtime directory. No global tmp fallback.
 static HANDLE runtime_file(DWORD pid, unsigned hi, unsigned lo)
@@ -38,6 +61,7 @@ static HANDLE runtime_file(DWORD pid, unsigned hi, unsigned lo)
     char dir[64], path[MAX_PATH];
     DWORD n = GetEnvironmentVariableA("PXPAR_LIVE_DIR", dir, sizeof(dir));
     if (!n) n = GetEnvironmentVariableA("XDG_RUNTIME_DIR", dir, sizeof(dir));
+    if (!n) n = wine_uid_dir(dir, sizeof(dir));
     if (n <= 10 || n >= sizeof(dir) || strncmp(dir, "/run/user/", 10) ||
         strspn(dir + 10, "0123456789") != n - 10) return INVALID_HANDLE_VALUE;
     snprintf(path, sizeof(path), "Z:\\run\\user\\%s\\UnhobbleX-Live-v1-%lu-%08x%08x.shm", dir + 10, pid, hi, lo);
