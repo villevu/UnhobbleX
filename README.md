@@ -37,6 +37,23 @@ This tool is a work in progress. I've been testing it on my main Ryzen 7 3700X +
 
 Currently the tool still needs .NET Framework 4.x and Windows PowerShell, both normally included in Windows 10 and 11.
 
+## Linux (Steam Proton)
+
+The games run under Proton as usual and load the same Windows PhysX loader. The control panel runs natively on Linux instead: the Windows panel can't do its job inside a Proton prefix, where it has no administrator rights and can't run the Windows tools setup uses. The Linux panel is in `tools/linux` and has a Games page and a Live monitor; the keyboard shortcut editor, test scenes, benchmarks and the mini-game are Windows-only for now.
+
+1. Install GTK 4, libadwaita and msitools (Ubuntu and Debian: `sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 msitools`). msitools unpacks the PhysX copy for the games that need one; nothing is installed into the prefix.
+2. Get this repository, then put the `UnhobbleX-files` folder from the Windows ZIP next to `tools/linux/unhobblex` (or point `UNHOBBLEX_FILES` at it). It holds the loader the games load.
+3. Close your games and run `tools/linux/unhobblex`. Steam libraries and their Proton prefixes are found automatically, and so are Heroic (GOG, Epic), Lutris and Epic's own Linux app, plus games that a store app such as the EA app installed inside one of their prefixes. A game you have more than once, for example on Steam and on GOG, is listed once per copy. Set games up from the Games page as on Windows.
+4. Start each game from Steam as usual. The Live monitor connects to the running game through the loader's live interface (see [DEVELOPMENT.md](DEVELOPMENT.md), "Live controls for scripts"), so the mode and the thread count can be switched from the panel while you play.
+
+`tools/linux/unhobblex --help` lists the command-line options (`--list`, `--plan`, `--install`, `--remove` and more) for doing the same without the window.
+
+**Things that differ on Linux:**
+
+- Borderlands 2 and Metro: Last Light also come as native Linux builds, which UnhobbleX can't speed up. Choose a Proton version in the game's Steam **Properties → Compatibility** so Steam installs the Windows build.
+- Mirror's Edge uses the PhysX that Steam installs into its prefix on the first start. Start the game once, to the main menu, before you set it up.
+- Some games stop drawing while another window has the focus, so to compare modes in the same spot, use F5 / F6 in the game rather than the panel.
+
 ## Supported games
 
 UnhobbleX only patches PhysX builds it recognizes and leaves others untouched. Editions and patches can differ, so check the Games tab for your install.
