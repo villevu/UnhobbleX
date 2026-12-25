@@ -10,7 +10,7 @@ namespace UnhobbleX
     // ParCtl.overlay_status (loader/par_ctl.h): PC_OVL_SUPPORTED | code.  A loader from before the overlay existed leaves the whole word 0.
     static class OvlStatus
     {
-        public const int Supported = 0x100, Waiting = 0, Active = 1, NoDxgi = 2, NoFps = 3, Failed = 4, NoHook = 5;
+        public const int Supported = 0x100, Waiting = 0, Active = 1, NoDxgi = 2, NoFps = 3, Failed = 4, NoHook = 5, NoApi = 6;
     }
 
     // Where the overlay sits: ParCtl.overlay_pos (0x138, both sides write it) and the words of par_overlay.txt (loader/par_overlay.h OVL_POS_*, par_overlay_state.h).  A position is two numbers,
@@ -166,7 +166,7 @@ namespace UnhobbleX
                 v.Hint = "This game runs an older loader, without the overlay switch. Update it on the “Games / install…” page and restart the game.";
                 return v;
             }
-            if ((status & 0xFF) > OvlStatus.NoHook)
+            if ((status & 0xFF) > OvlStatus.NoApi)
             {
                 v.Hint = "Not available: the loader reports an overlay state this panel does not know (0x" + (status & 0xFF).ToString("X") + "). Update the panel.";
                 return v;
@@ -181,6 +181,9 @@ namespace UnhobbleX
                     return v;
                 case OvlStatus.NoHook:
                     v.Hint = "Not available: the frame hook could not be installed on this system (see physx_loader.log)."; v.Warn = true;
+                    return v;
+                case OvlStatus.NoApi:
+                    v.Hint = "Not available in this game: it renders with OpenGL, and the overlay draws with Direct3D only. The frame counter here works.";
                     return v;
                 case OvlStatus.Failed:
                     v.Hint = "Switched off after an error in the game's Direct3D calls (details in physx_loader.log). Restart the game to try again."; v.Warn = true;

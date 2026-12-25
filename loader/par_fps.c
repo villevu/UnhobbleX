@@ -436,6 +436,27 @@ static int hook_dxgi(void)
     return ok;
 }
 
+// ---- OpenGL (Darkest of Days): frames counted at gdi32's SwapBuffers, which is a jmp [import] stub into gdi32full.dll; the function it reaches is hooked.
+// Nothing is drawn (the overlay draws with Direct3D only).
+typedef BOOL (WINAPI *SwapBuffers_t)(HDC dc);
+static SwapBuffers_t g_swapbuffers;
+static BOOL WINAPI hook_swapbuffers(HDC dc)
+{
+    par_ctl_frame((unsigned)(size_t)dc);
+    return g_swapbuffers(dc);
+}
+static int hook_gl(void)
+{
+    int ok = 0;
+    __try {
+        HMODULE m = GetModuleHandleA("gdi32.dll"); unsigned char* f = m ? (unsigned char*)GetProcAddress(m, "SwapBuffers") : NULL;
+        if (!f) return 0;
+        if (f[0] == 0xFF && f[1] == 0x25) f = **(unsigned char***)(f + 2);       // jmp dword ptr [import]
+        ok = hook_function(f, (void*)hook_swapbuffers, "SwapBuffers", (void**)&g_swapbuffers);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf_("par/fps: exception %08lX while hooking SwapBuffers - skipped", GetExceptionCode()); ok = 0; }
+    return ok;
+}
+
 extern void par_prof_poll(const char* dir, int core_kind);
 extern void par_bg_start(const char* dir);
 extern int par_is_283(void);
@@ -451,7 +472,7 @@ static void hook_failed(const char* why)
 
 static DWORD WINAPI fps_thread(LPVOID unused)
 {
-    DWORD seen9 = 0, seenx = 0; int did9 = 0, didx = 0;
+    DWORD seen9 = 0, seenx = 0, seengl = 0; int did9 = 0, didx = 0, didgl = 0;
     for (;;) {
         Sleep(100);
         g_ctl->clock_ms = par_ctl_now_ms();
@@ -471,6 +492,15 @@ static DWORD WINAPI fps_thread(LPVOID unused)
                 did9 = 1;
                 if (hook_d3d9()) g_ctl->fps_state |= 1;
                 else hook_failed("the Direct3D 9 Present hook could not be installed (see the par/fps lines)");
+            }
+        }
+        // OpenGL only in a process without Direct3D (Direct3D games can load opengl32.dll too), 6 s after it loaded opengl32.dll
+        if (!didgl && GetModuleHandleA("opengl32.dll") && !GetModuleHandleA("d3d9.dll") && !GetModuleHandleA("dxgi.dll")) {
+            if (!seengl) seengl = now;
+            if (now - seengl > 6000) {
+                didgl = 1;
+                if (hook_gl()) { g_ctl->fps_state |= 256; par_overlay_unavailable(PC_OVL_NO_API, "this game renders with OpenGL; the overlay draws with Direct3D only"); }
+                else hook_failed("the SwapBuffers hook could not be installed (see the par/fps lines)");
             }
         }
         if (!didx && GetModuleHandleA("dxgi.dll") && (GetModuleHandleA("d3d11.dll") || GetModuleHandleA("d3d10.dll") || GetModuleHandleA("d3d10_1.dll"))) {

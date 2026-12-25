@@ -2338,7 +2338,7 @@ namespace UnhobbleX
         void Connect()
         {
             adminGame = null; if (hobble != null) hobble.AdminGame = null;
-            foreach (var nm in new[] { "Borderlands2", "metro2033", "MetroLL", "mafia2", "ShippingPC-BmGame", "BatmanAC", "MirrorsEdge", "cryostasis", "AliceMadnessReturns", "minisim", "fpstest" })       // minisim / fpstest = my test harnesses
+            foreach (var nm in new[] { "Borderlands2", "metro2033", "MetroLL", "mafia2", "ShippingPC-BmGame", "BatmanAC", "MirrorsEdge", "cryostasis", "AliceMadnessReturns", "darkestofdays", "minisim", "fpstest" })       // minisim / fpstest = my test harnesses
                 foreach (var p in Process.GetProcessesByName(nm))
                     using (p)
                     {
@@ -2807,6 +2807,7 @@ namespace UnhobbleX
             if (n.StartsWith("mirrorsedge")) return "Mirror's Edge";
             if (n.StartsWith("cryostasis")) return "Cryostasis";
             if (n.StartsWith("alicemadnessreturns")) return "Alice: Madness Returns";
+            if (n.StartsWith("darkestofdays")) return "Darkest of Days";
             return null;
         }
 
@@ -2872,9 +2873,9 @@ namespace UnhobbleX
             if (WindowState == FormWindowState.Minimized) return;
             string note = "";
             int fst = b.I(Off.FpsState);
-            if ((fst & 4) != 0 && (fst & 3) == 0) note = "The frame counter could not be installed on this system (see physx_loader.log). Everything else works.";
+            if ((fst & 4) != 0 && (fst & (3 | 256)) == 0) note = "The frame counter could not be installed on this system (see physx_loader.log). Everything else works.";
             else if (frames.T.Count == 0) note = "Waiting for frames ... the counter starts about 8 s after the game's PhysX started and needs the game to be rendering.";
-            lblFpsSrc.Text = (fst & 1) != 0 ? "counted via Direct3D 9" : ((fst & 2) != 0 ? "counted via DXGI (Direct3D 10/11)" : "");
+            lblFpsSrc.Text = (fst & 1) != 0 ? "counted via Direct3D 9" : (fst & 2) != 0 ? "counted via DXGI (Direct3D 10/11)" : (fst & 256) != 0 ? "counted via OpenGL (SwapBuffers)" : "";
             UpdateFps((long)(uint)b.I(Off.ClockMs), note);
             if (!compact) UpdateHobble(b);
         }

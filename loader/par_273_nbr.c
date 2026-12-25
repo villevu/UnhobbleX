@@ -17,6 +17,13 @@
 //
 // On by default with the hook (an empty par_nonbr.txt keeps it serial). Verification: with an empty par_nbrcheck.txt the original produces the real output
 // and the threaded result is computed as well, compared byte for byte, and logged every few seconds (PXPAR_NBRBREAK breaks it on purpose to test the check).
+//
+// Growing a buffer changes the distance test. The routine keeps radius^2 on the x87 stack at the caller's precision and a float copy of it on its stack
+// (fsts [esp+20h]); every path that grows `out` drops the x87 value (fstp st(0)) and reloads the float copy, so from the first growth on, a pair whose
+// squared distance lies between the two values is decided the other way. A copy that grows its chunk buffer, or an original that would have grown
+// `out` (total >= capacity: it grows when count + 2 >= capacity before an append, from count 0), can therefore give a different list. Such calls are
+// left to the original: the threaded result is used only when no chunk grew and the total stays below the capacity of `out` (nb_exact). The chunk
+// buffers keep what they grew to, and `out` keeps what the original grew it to, so this settles after the first calls.
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,7 +83,7 @@ static unsigned char* make_copy(Slot* slot)
     for (int i = 0; i < 3; ++i)  { unsigned o = AT(R273(g_calls_memcpy[i])); *(int*)(c + o + 1) = (int)((g_base + NB_MEMCPY) - (c + o + 5)); }
     for (int i = 0; i < 6; ++i)  { unsigned o = AT(R273(g_alloc_loads[i])); c[o] = 0xB9; *(void**)(c + o + 1) = &g_fa; c[o + 5] = 0x90; }   // mov ecx, &g_fa
     unsigned char* s = c + size; unsigned o = AT(NB_START);
-    if (par_273_build() == PAR_273_57) {
+    if (par_273_fp()) {
         // 2.7.3.57 (frame pointer; bucket index at [ebp-28h]): start: test edx,-4 ; je exit (12 bytes) -> jmp stub ; stub = the same test and je, then
         // mov eax,[slot.start] ; mov [ebp-28h],eax ; jmp body.  End: mov edx,[ecx+8] ; sub edx,[ecx+4] (6 bytes) -> mov edx,[slot.end] ; sar edx,2 -> nop
         c[o] = 0xE9; *(int*)(c + o + 1) = (int)(s - (c + o + 5)); memset(c + o + 5, 0x90, 7);
@@ -147,7 +154,8 @@ static void ensure_pool(int helpers)
 
 static Out g_chunk[NB_MAXCH];
 static unsigned short* g_check_buf; static unsigned g_check_cap;
-static unsigned long g_checked, g_mismatch, g_skipped; static DWORD g_last_log;
+static unsigned long g_checked, g_mismatch, g_skipped, g_grew; static DWORD g_last_log;
+static unsigned g_chunk_cap0[NB_MAXCH]; static int g_chunk_grew;
 
 // Run the search on the workers; result in g_chunk[0..n). Returns the number of chunks, or 0 when not worth it.
 static int g_nt_on; static LARGE_INTEGER g_nt_mid; static double g_nt_qpf, g_nt_t[3], g_nt_n, g_nt_bytes, g_nt_max; static DWORD g_nt_log;   // PXPAR_NBRTIME (nb_hook_inner)
@@ -169,8 +177,10 @@ static unsigned run_parallel(void* hash, void* parts, float r)
     static unsigned bounds[NB_MAXCH + 1]; unsigned k = 0; unsigned long long acc = 0;
     bounds[0] = 0;
     for (unsigned b = 0; b < nb && k + 1 < n; ++b) { acc += cost[b]; if (acc * n >= (unsigned long long)(k + 1) * total) bounds[++k] = b + 1; }
-    bounds[++k] = g_break ? nb - 1 : nb; n = k;                        // g_break: test of the check itself (PXPAR_NBRBREAK drops the last bucket)
-    for (unsigned i = 0; i < n; ++i) if (g_chunk[i].cap == 0) { g_chunk[i].cap = 1 << 16; g_chunk[i].data = (unsigned short*)malloc(g_chunk[i].cap); }
+    if (bounds[k] < nb) bounds[++k] = nb;                              // the loop may already have ended the last chunk at nb: no empty chunk [nb, nb),
+    if (g_break) bounds[k] = nb - 1;                                   // whose copy would read bucket nb before its end check
+    n = k;                                                             // g_break: test of the check itself (PXPAR_NBRBREAK drops the last bucket)
+    for (unsigned i = 0; i < n; ++i) { if (g_chunk[i].cap == 0) { g_chunk[i].cap = 1 << 16; g_chunk[i].data = (unsigned short*)malloc(g_chunk[i].cap); } g_chunk_cap0[i] = g_chunk[i].cap; }
     Job j; j.hash = hash; j.parts = parts; j.r = r; j.n = n; j.bounds = bounds; j.outs = g_chunk; j.next = 0; j.fn = NULL;
     { unsigned short cw; __asm { fnstcw cw } j.cw = cw; j.csr = _mm_getcsr(); }
     int helpers = threads - 1; ensure_pool(helpers); if (helpers > g_nw) helpers = g_nw;
@@ -180,12 +190,21 @@ static unsigned run_parallel(void* hash, void* parts, float r)
     run_chunks(&j, 0);
     HANDLE hs[NB_MAXW]; for (int i = 0; i < helpers; ++i) hs[i] = g_w[i].done;
     if (helpers) WaitForMultipleObjects((DWORD)helpers, hs, TRUE, INFINITE);
+    g_chunk_grew = 0; for (unsigned i = 0; i < n; ++i) g_chunk_grew |= g_chunk[i].cap != g_chunk_cap0[i];
     return n;
+}
+
+// 1 when the n chunks of the last run_parallel are exactly what the original writes into a list of capacity `cap`: no chunk grew its buffer, and the
+// original would not have grown its own (see the top of the file: a growth switches the distance test to the float radius^2).
+static int nb_exact(unsigned n, unsigned cap)
+{
+    unsigned total = 0; for (unsigned i = 0; i < n; ++i) total += g_chunk[i].count;
+    return !g_chunk_grew && total < cap;
 }
 
 // Copy the chunks into the game's `out`. It is grown through the game's allocator straight to the capacity the original reaches by doubling (it grows
 // whenever count + 2 >= capacity before an append, so it ends at the first doubling above the total); the old contents need not be kept, the original
-// starts `out` at count 0.
+// starts `out` at count 0. (Only called after nb_exact, so `out` is already big enough; the growth is kept for safety.)
 static void merge(Out* out, unsigned n)
 {
     unsigned total = 0; for (unsigned i = 0; i < n; ++i) total += g_chunk[i].count;
@@ -368,7 +387,7 @@ static void bd_install(unsigned char* base, const char* dir)
     static const unsigned char s_hash[] = { 0x66, 0x69, 0xC0, 0xEF, 0x1E, 0x66, 0x6B, 0xD2, 0x65 };   // imul ax,ax,1EEFh ; imul dx,dx,65h
     // 2.7.3.57 (at 0x209DD9): mov edx,1EEFh ; imul dx,[esi+60h] ; mov ax,[esi+5Eh] ; imul ax,ax,65h - the same z*1EEFh + y*65h (+ x)
     static const unsigned char s_hash57[] = { 0xBA, 0xEF, 0x1E, 0x00, 0x00, 0x66, 0x0F, 0xAF, 0x56, 0x60, 0x66, 0x8B, 0x46, 0x5E, 0x66, 0x6B, 0xC0, 0x65 };
-    int hash_ok = par_273_build() == PAR_273_57 ? !memcmp(base + BD_FN + 0x29, s_hash57, sizeof(s_hash57)) : !memcmp(base + R273(0x2851C4), s_hash, sizeof(s_hash));
+    int hash_ok = par_273_fp() ? !memcmp(base + BD_FN + 0x29, s_hash57, sizeof(s_hash57)) : !memcmp(base + R273(0x2851C4), s_hash, sizeof(s_hash));
     int ok = call_to(base, BD_SITE, BD_FN) && call_to(base, R273(0x2851F4), R273(0x284C90)) && call_to(base, R273(0x2851FA), R273(0x284D50)) && call_to(base, R273(0x285207), R273(0x285020))
           && call_to(base, R273(0x285057), R273(0x284EF0)) && call_to(base, R273(0x285074), BD_COPY) && hash_ok
           && base[R273(0x28520F)] == 0xC2 && base[R273(0x28520F) + 1] == 0x0C && base[R273(0x263E2A)] == 0xC2 && base[R273(0x263E2A) + 1] == 0x04;
@@ -540,7 +559,7 @@ static void ro_install(unsigned char* base, const char* dir)
     static const unsigned char s_tab[] = { 0xBE, 0x00, 0x04, 0x00, 0x00 };                     // mov esi,400h
     // 2.7.3.57: the first table loop counts in [ebp-10h] (mov dword ptr [ebp-10h],400h), the lookup masks with mov ecx,3FFh ; and ax,cx
     static const unsigned char s_tab57[] = { 0xC7, 0x45, 0xF0, 0x00, 0x04, 0x00, 0x00 }, s_mask57[] = { 0xB9, 0xFF, 0x03, 0x00, 0x00, 0x66, 0x23, 0xC1 };
-    int tab_ok = par_273_build() == PAR_273_57
+    int tab_ok = par_273_fp()
         ? !memcmp(base + RO_FN + 0x0D, s_tab57, sizeof(s_tab57)) && !memcmp(base + RO_FN + 0x124, s_tab, 5) && !memcmp(base + RO_LOOKUP + 0x2D, s_mask57, sizeof(s_mask57))
         : !memcmp(base + R273(0x28499D), s_tab, 5) && !memcmp(base + R273(0x284ABC), s_tab, 5) && base[R273(0x2847CD)] == 0x66 && *(unsigned short*)(base + R273(0x2847CF)) == 0x3FF;   // and ax,3FFh
     int ok = call_to(base, RO_SITE, RO_FN) && call_to(base, R273(0x284A72), RO_LOOKUP) && call_to(base, R273(0x284B7A), RO_LOOKUP) && call_to(base, R273(0x284BCB), BD_COPY)
@@ -701,7 +720,8 @@ static void __fastcall nb_hook_inner(void* hash, void* edx, Out* out, void* part
         LARGE_INTEGER t0, t2; if (g_nt_on) QueryPerformanceCounter(&t0);
         unsigned n = out->cap ? run_parallel(hash, parts, r) : 0;        // capacity 0: the original never grows it - leave that case to the original
         if (n && g_nt_on) QueryPerformanceCounter(&t2);
-        if (n) { merge(out, n); ++g_par; } else { g_orig(hash, NULL, out, parts, r); ++g_skipped; }
+        if (n && nb_exact(n, out->cap)) { merge(out, n); ++g_par; }
+        else { g_orig(hash, NULL, out, parts, r); if (n) ++g_grew; else ++g_skipped; }
         if (n && g_nt_on) {
             LARGE_INTEGER t3; QueryPerformanceCounter(&t3);
             double a = (g_nt_mid.QuadPart - t0.QuadPart) / g_nt_qpf, b = (t2.QuadPart - g_nt_mid.QuadPart) / g_nt_qpf, c = (t3.QuadPart - t2.QuadPart) / g_nt_qpf;
@@ -713,32 +733,37 @@ static void __fastcall nb_hook_inner(void* hash, void* edx, Out* out, void* part
                 g_nt_t[0] = g_nt_t[1] = g_nt_t[2] = g_nt_n = g_nt_bytes = g_nt_max = 0; }
         }
         DWORD now = GetTickCount();
-        if (now - g_last_log > 30000) { g_last_log = now; logf_("par/nbr: %lu calls threaded, %lu serial (small or no capacity)", g_par, g_skipped); }
+        if (now - g_last_log > 30000) { g_last_log = now; logf_("par/nbr: %lu calls threaded, %lu serial (small or no capacity), %lu serial (a buffer grew)", g_par, g_skipped, g_grew); }
         InterlockedExchange(&g_busy, 0);
         return;
     }
+    unsigned cap0 = out->cap;
     g_orig(hash, NULL, out, parts, r);                                  // the real result (verification mode)
     unsigned n = run_parallel(hash, parts, r);
-    if (n) {
+    if (n && !nb_exact(n, cap0)) { ++g_grew; n = 0; }                   // normal mode leaves these to the original: nothing to compare
+    else if (n) {
         unsigned total = 0; for (unsigned i = 0; i < n; ++i) total += g_chunk[i].count;
         int same = total == out->count;
         if (same) { unsigned pos = 0; for (unsigned i = 0; i < n && same; ++i) { same = !memcmp((unsigned char*)out->data + pos, g_chunk[i].data, g_chunk[i].count); pos += g_chunk[i].count; } }
         ++g_checked; if (!same) { if (g_mismatch++ < 5) logf_("par/nbr: MISMATCH: original %u bytes, threaded %u bytes in %u chunks", out->count, total, n); }
-    } else ++g_skipped;
+    } else if (!n) ++g_skipped;
     DWORD now = GetTickCount();
-    if (now - g_last_log > 5000) { g_last_log = now; logf_("par/nbr: check: %lu calls compared, %lu mismatches, %lu too small", g_checked, g_mismatch, g_skipped); }
+    if (now - g_last_log > 5000) { g_last_log = now; logf_("par/nbr: check: %lu calls compared, %lu mismatches, %lu too small, %lu with a buffer that grew", g_checked, g_mismatch, g_skipped, g_grew); }
     InterlockedExchange(&g_busy, 0);
 }
 
 void par_273_nbr_install(unsigned char* base, const char* dir)
 {
     g_base = base;
-    int ok = call_to(base, NB_SITE, NB_FN);
+    // 2.8.1 (Darkest of Days): the search itself is par_281_nbr.c's (installed first; its call site points there). Here only the cell-hash build before
+    // it and the reorder after the dynamics, on this file's pool (no code copies are needed for those).
+    const int b281 = par_273_build() == PAR_273_281;
+    int ok = b281 || call_to(base, NB_SITE, NB_FN);
     for (int i = 0; ok && i < 13; ++i) ok = call_to(base, R273(g_calls_lookup[i]), NB_LOOKUP);
     for (int i = 0; ok && i < 3; ++i) ok = call_to(base, R273(g_calls_memcpy[i]), NB_MEMCPY);
     for (int i = 0; ok && i < 6; ++i) ok = base[R273(g_alloc_loads[i])] == 0x8B && base[R273(g_alloc_loads[i]) + 1] == 0x0D && *(unsigned*)(base + R273(g_alloc_loads[i]) + 2) == *(unsigned*)(base + R273(g_alloc_loads[0]) + 2);
     static const unsigned char s_start[] = { 0x89, 0x44, 0x24, 0x30, 0x0F, 0x84 }, s_end[] = { 0x8B, 0x51, 0x08, 0x2B, 0x51, 0x04, 0x83, 0xC0, 0x01, 0x89, 0x44, 0x24, 0x3C, 0x0F, 0xB7, 0xC0, 0xC1, 0xFA, 0x02, 0x3B, 0xC2, 0x0F, 0x85 };
-    if (par_273_build() == PAR_273_57) {   // the frame-pointer form of the same loop control: bucket index [ebp-28h], loop back to the body after push ebx/edi
+    if (par_273_fp()) {   // the frame-pointer form of the same loop control: bucket index [ebp-28h], loop back to the body after push ebx/edi
         static const unsigned char s_start57[] = { 0x89, 0x45, 0xD8, 0xF7, 0xC2, 0xFC, 0xFF, 0xFF, 0xFF, 0x0F, 0x84 },
             s_end57[] = { 0x8B, 0x45, 0xD8, 0x8B, 0x51, 0x08, 0x2B, 0x51, 0x04, 0x40, 0x89, 0x45, 0xD8, 0x0F, 0xB7, 0xC0, 0xC1, 0xFA, 0x02, 0x3B, 0xC2, 0x0F, 0x85 };
         ok = ok && !memcmp(base + NB_START - 3, s_start57, sizeof(s_start57)) && NB_START + 12 + *(int*)(base + NB_START + 8) == NB_EXIT
@@ -749,6 +774,11 @@ void par_273_nbr_install(unsigned char* base, const char* dir)
     ok = ok && !memcmp(base + NB_START, s_start, sizeof(s_start)) && NB_START + 10 + *(int*)(base + NB_START + 6) == NB_EXIT && !memcmp(base + NB_ENDCHK, s_end, sizeof(s_end))
             && base[NB_END - 3] == 0xC2 && base[NB_END - 2] == 0x0C && base[NB_END - 1] == 0x00;
     if (!ok) { logf_("par/nbr: code signature mismatch - neighbour search stays serial"); return; }
+    if (b281) {
+        g_ncopies = NB_MAXW;                                            // the pool's size limit; run_chunks only runs the copies for the search
+        bd_install(base, dir); ro_install(base, dir);
+        return;
+    }
     char p[MAX_PATH * 2]; snprintf(p, sizeof(p), "%spar_nbrcheck.txt", dir);
     g_check = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES || GetEnvironmentVariableA("PXPAR_NBRCHECK", NULL, 0) > 0;
     g_break = GetEnvironmentVariableA("PXPAR_NBRBREAK", NULL, 0) > 0;
@@ -776,7 +806,7 @@ void par_273_nbr_install(unsigned char* base, const char* dir)
       unsigned dsite = R273(0x26408E), dfn = R273(0x286480);
       // the call in 0x264070 and the start of the dynamics: cmp byte [esp+0Ch],0 / push ebx / push esi / mov esi,[esp+0Ch] / mov ebx,ecx / jne +21
       static const unsigned char dsig[] = { 0x80, 0x7C, 0x24, 0x0C, 0x00, 0x53, 0x56, 0x8B, 0x74, 0x24, 0x0C, 0x8B, 0xD9, 0x75, 0x21 };
-      if (g_m3_npi && par_273_build() != PAR_273_57 && call_to(base, dsite, dfn) && !memcmp(base + dfn, dsig, sizeof(dsig)) && base[R273(0x2864A6)] == 0xE8
+      if (g_m3_npi && !par_273_fp() && call_to(base, dsite, dfn) && !memcmp(base + dfn, dsig, sizeof(dsig)) && base[R273(0x2864A6)] == 0xE8
           && call_to(base, R273(0x2864E5), R273(0x286360))) {
           g_dyn_orig = (dyn_fn)(base + dfn); unsigned char* ds = base + dsite;
           VirtualProtect(ds, 5, PAGE_EXECUTE_READWRITE, &old); *(int*)(ds + 1) = (int)((unsigned char*)dyn_hook - (ds + 5)); VirtualProtect(ds, 5, old, &old);

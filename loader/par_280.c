@@ -33,6 +33,9 @@ static const Core280 g_cores[] = {
     { "2.7.3.57 runtime (Cryostasis, PhysX 9.23.1019, 5,315,112 bytes)", 0x20B0F0, 0x207E28, 0x20B040, 0x20B19E, 1 },
     // PhysX System Software 9.09.0814, the one Arkham Asylum brings along: the 2.8.1.51 entry above moved (stage and everything under it identical)
     { "2.8.1.33 (Arkham Asylum, PhysX 9.09.0814, 4,543,768 bytes)",    0x2D9210, 0x2A6A0C, 0x2D9140, 0x2D92CF },
+    // PhysX System Software 9.19.0218 (GOG's and Lutris' Darkest of Days set-ups): 2.8.1.58's code byte for byte at the same addresses; only
+    // pointers into .rdata moved (16-144 bytes) and the build paths differ. The stage, the packet function and both call sites are identical.
+    { "2.8.1.57 (PhysX 9.19.0218, 5,833,784 bytes)",                   0x249EE0, 0x2463E8, 0x249E30, 0x249F8E, 1 },
 };
 #define NARGS           13
 #define MAX_WORKERS     31
@@ -80,7 +83,7 @@ static Cost* cost_of(void* key)
     old->key = key; old->us = 20.0; old->stamp = ++g_cost_stamp; return old;
 }
 
-typedef struct Job { Def* d; unsigned n; volatile LONG next; unsigned short cw; unsigned csr; } Job;
+typedef struct Job { Def* d; unsigned n; volatile LONG next; unsigned short cw; unsigned csr; void (*fn)(void* ctx, unsigned task); void* ctx; } Job;   // fn: other work (par_280_for)
 typedef struct Worker { HANDLE th, go, done; } Worker;
 static Worker g_w[MAX_WORKERS]; static int g_nw; static Job* volatile g_job;
 static int me_sleep_stage;
@@ -98,21 +101,27 @@ static void run_one(Def* d)
     else run_packet(d, d->a[1], d->a[2]);
     QueryPerformanceCounter(&b); d->dt = b.QuadPart - a.QuadPart;
 }
+extern void par_281_conv_piece(int on);     // par_281_conv.c: checks the SSE mode once per piece instead of on every particle-shape test
 static void run_deferred(Batch* batch, unsigned slot, void* scratch, int first)
 {
     Def* tasks = (Def*)batch->context;
     unsigned i = batch_claim(batch);
     if (i >= batch->count) return;
     if (slot && !g_helper_work) _InterlockedExchange(&g_helper_work, 1);
+    par_281_conv_piece(1);
     do {
         run_one(&tasks[i]);
         i = batch_claim(batch);
     } while (i < batch->count);
+    par_281_conv_piece(0);
 }
 
 static void run_loop(Job* j)
 {
+    if (j->fn) { for (;;) { LONG i = _InterlockedIncrement(&j->next) - 1; if ((unsigned)i >= j->n) return; j->fn(j->ctx, (unsigned)i); } }
+    par_281_conv_piece(1);
     for (;;) { LONG i = _InterlockedIncrement(&j->next) - 1; if ((unsigned)i >= j->n) break; run_one(&j->d[i]); }
+    par_281_conv_piece(0);
 }
 static DWORD WINAPI worker_main(LPVOID p)
 {
@@ -277,7 +286,7 @@ void* __cdecl par280_flush(void)
                 Def* t = &q->t[nt++]; *t = *d; t->a[1] = out; t->a[2] = end; t->weight = units; out = end;
             }
         }
-        Job j; j.d = q->t; j.n = nt; j.next = 0;
+        Job j; j.d = q->t; j.n = nt; j.next = 0; j.fn = NULL; j.ctx = NULL;
         { unsigned short cw; __asm { fnstcw cw } j.cw = cw; j.csr = _mm_getcsr(); }
         helpers = nt ? (int)nt - 1 : 0; if (helpers > want - 1) helpers = want - 1;
         { double min_us = ctl->min_us < 0 ? 0 : ctl->min_us; if (pred_us < min_us && !g_unit_override) helpers = 0; }   // not worth waking anybody
@@ -346,6 +355,28 @@ joined:
             s_ser = s_par = 0; s_n = 0; g_st_work = g_st_max = g_st_pieces = g_st_units = g_st_helpers = 0; }
     }
     return q->ret;
+}
+
+// Other work on the same pool, from the physics thread outside the collision stage (par_281_nbr.c): fn(ctx, 0..ntasks-1) on the helpers and the caller,
+// with the caller's x87 control word and MXCSR. Returns 0 without running anything when the pool is in use (another scene's stage) or Off is selected.
+int par_280_for(void (*fn)(void* ctx, unsigned task), void* ctx, unsigned ntasks)
+{
+    ParCtl* ctl = g_ctl;
+    if (!ctl->enabled || _InterlockedCompareExchange(&g_busy, 1, 0) != 0) return 0;
+    int want = ctl->threads; if (want > MAX_WORKERS + 1) want = MAX_WORKERS + 1;
+    Job j; memset(&j, 0, sizeof(j)); j.fn = fn; j.ctx = ctx; j.n = ntasks;
+    { unsigned short cw; __asm { fnstcw cw } j.cw = cw; j.csr = _mm_getcsr(); }
+    int helpers = (int)ntasks - 1; if (helpers > want - 1) helpers = want - 1;
+    if (helpers > 0) { ensure_pool(helpers); if (helpers > g_nw) helpers = g_nw; }
+    if (helpers > 0) {
+        g_job = &j;
+        for (int i = 0; i < helpers; ++i) SetEvent(g_w[i].go);
+        run_loop(&j);
+        HANDLE h[MAX_WORKERS]; for (int i = 0; i < helpers; ++i) h[i] = g_w[i].done;
+        WaitForMultipleObjects((DWORD)helpers, h, TRUE, INFINITE);
+    } else run_loop(&j);
+    _InterlockedExchange(&g_busy, 0);
+    return 1;
 }
 
 // replaces `call 2B4030` in 28E480: [ret][14 args] on the stack, ecx = this; the stage pops its own arguments

@@ -52,6 +52,7 @@ UnhobbleX only patches PhysX builds it recognizes and leaves others untouched. E
 | Mafia II Classic and Public Demo (Steam) | Particles and cloth. |
 | Mirror's Edge (Steam) | Very fast now overall, let me know if you find any slow spots still. |
 | Cryostasis (Full game + Tech Demo) | Particles and fluids. Start the full game from UnhobbleX. |
+| Darkest of Days | Particles and fluids, on NVIDIA's PhysX 2.8.1.57 / 2.8.1.58 (PhysX System Software). New, little tested. |
 
 ## Modes and controls
 

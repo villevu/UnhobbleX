@@ -26,6 +26,7 @@
 #define PC_GAME_MAFIA    6
 #define PC_GAME_ARKHAM_CITY 7     // Batman: Arkham City (par_bl2.c collision and SPH)
 #define PC_GAME_ALICE    8          // Alice: Madness Returns (par_bl2.c collision and SPH on its Arkham City-like core; docs/ALICE_MADNESS_RETURNS_AUDIT.md)
+#define PC_GAME_DARKEST  11       // Darkest of Days (par_280.c collision stage on the 2.8.1.57/58 runtime); 9 and 10 are The Bureau and the Pre-Sequel in their open changes
 
 #define PC_FLAG_PAR      1                  // step ran in parallel
 #define PC_FLAG_SMALL    2                  // hook on, but too little work: ran serially

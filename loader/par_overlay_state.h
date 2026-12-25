@@ -14,6 +14,7 @@
 #define PC_OVL_NO_FPS    3                  // par_nofps.txt switches the Present hooks off, and with them the overlay
 #define PC_OVL_FAILED    4                  // an exception or repeated Direct3D failures switched it off for this run
 #define PC_OVL_NO_HOOK   5                  // a Present hook (Direct3D 9, or DXGI) could not be installed and no frame has come through the other one
+#define PC_OVL_NO_API    6                  // the game renders with OpenGL: frames are counted (SwapBuffers), the card is drawn with Direct3D only
 
 // ParCtl.overlay_pos (0x138; both sides write it): where the card sits on the screen.  0 = a loader from before the position existed (the panel then has nothing to move); otherwise
 // PC_OVL_POS_SET | fy << 16 | fx with fx, fy in permille 0..1000 (par_overlay.h OVL_POS_*): one word, so a reader never sees the x of one position with the y of another.  The loader fills it

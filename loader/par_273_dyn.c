@@ -1284,7 +1284,7 @@ static void di_install(unsigned char* base, const char* dir)
     static const unsigned char s_loop[] = { 0xD9, 0x41, 0x20, 0x0F, 0xB7, 0xD6, 0xD9, 0x41, 0x24 };   // 0x28638D: fld [ecx+20h] ; movzx edx,si ; fld [ecx+24h]
     // 2.7.3.57 (frame pointer: everything 3 bytes later at the start): the same operations; its speed is |v|^2 = (vy^2 + vx^2) + vz^2 where 2.7.3.50 has
     // (vx^2 + vy^2) + vz^2, the same value (an add of two values is exact under exchange), so integ_range serves both
-    int b57 = par_273_build() == PAR_273_57;
+    int b57 = par_273_fp();
     unsigned o_fn = b57 ? 3 : 0, o_loop = b57 ? 0x31 : 0x2D, o_sqrt = b57 ? 0xE1 : 0xDB, o_ret = b57 ? 0x11C : 0x117;
     if (site[0] != 0xE8 || DI_SITE + 5 + *(int*)(site + 1) != DI_FN || memcmp(base + DI_FN + o_fn, s_fn, sizeof(s_fn)) || memcmp(base + DI_FN + o_loop, s_loop, sizeof(s_loop))
         || base[DI_FN + o_sqrt] != 0xD9 || base[DI_FN + o_sqrt + 1] != 0xFA || base[DI_FN + o_ret] != 0xC2 || base[DI_FN + o_ret + 1] != 0x04) {     // fsqrt ; ret 4
@@ -1385,7 +1385,7 @@ void par_273_dyn_install(unsigned char* base, const char* dir)
     0xDD, 0xDA, 0xDD, 0xD8, 0xDD, 0xD8, 0xE9, 0x7C, 0xFF, 0xFF, 0xFF
     };
     unsigned char* site = base + DY_SITE; unsigned char* fsite = base + DF_SITE;
-    g_57 = par_273_build() == PAR_273_57;
+    g_57 = par_273_fp();
     const unsigned char* ds = g_57 ? sig57 : sig; size_t dn = g_57 ? sizeof(sig57) : sizeof(sig);
     const unsigned char* fs = g_57 ? fsig57 : fsig; size_t fn = g_57 ? sizeof(fsig57) : sizeof(fsig);
     if (memcmp(base + DY_FN, ds, dn) || site[0] != 0xE8 || DY_SITE + 5 + *(int*)(site + 1) != DY_FN

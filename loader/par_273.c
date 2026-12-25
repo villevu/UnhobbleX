@@ -54,13 +54,35 @@ static const Addr g_57[] = {
     { 0x28EB83, 0x20CA6C }, { 0x28F080, 0x20CB90 }, { 0x28F8C0, 0x20D2C0 }, { 0x28FB10, 0x20D500 },     // triangle loop, shape test
     { 0x290BA0, 0x2886D0 }, { 0x296D36, 0x28E4BD }, { 0x298D2A, 0x290476 },     // memcpy, CRT floor, its control-word helper
 };
+// The same 2.7.3.50 addresses in the 2.8.1.58 core (PhysX 9.23.1019, Darkest of Days): every function above that holds one is the 2.7.3.57 function
+// instruction for instruction (operands that are addresses aside), found by comparing the two cores; the call sites in the fluid step driver were checked to
+// call the mapped functions. Not mapped: the CRT floor (two candidate copies; not on the hot path here), so it keeps the original.
+// The per-shape collision routine that holds the triangle / shape calls (0x28E5A0 -> 2.7.3.57 0x20C540) has a 12-byte larger frame in 2.8.1.58; the
+// calls and the code par_273_coll.c checks around them are the same.
+static const Addr g_281[] = {
+    { 0x263D60, 0x246020 }, { 0x263E2A, 0x2460ED }, { 0x26403C, 0x2462FC }, { 0x26405E, 0x24631E }, { 0x2640BB, 0x24637B }, { 0x284580, 0x247F90 },
+    { 0x284680, 0x2480B0 }, { 0x284745, 0x248165 }, { 0x2847A0, 0x2481D0 }, { 0x2847C5, 0x2481F5 }, { 0x284813, 0x248250 }, { 0x284990, 0x2483B0 },
+    { 0x284A72, 0x248487 }, { 0x284B7A, 0x248594 }, { 0x284BCB, 0x2485E7 }, { 0x284C82, 0x2486A3 }, { 0x284C90, 0x2486B0 }, { 0x284D50, 0x248770 },
+    { 0x284EF0, 0x248900 }, { 0x284F70, 0x248980 }, { 0x285020, 0x248A30 }, { 0x285057, 0x248A67 }, { 0x285074, 0x248A83 }, { 0x285190, 0x248BA0 },
+    { 0x2851F4, 0x248C04 }, { 0x2851FA, 0x248C0A }, { 0x285207, 0x248C14 }, { 0x28520F, 0x248C1C }, { 0x285220, 0x248C20 }, { 0x28524F, 0x248C45 },
+    { 0x285259, 0x248C51 }, { 0x28583A, 0x2491BC }, { 0x28584A, 0x2491C9 }, { 0x285858, 0x2491D6 }, { 0x285864, 0x2491DF }, { 0x2852C2, 0x248CAB },
+    { 0x2852E9, 0x248CD1 }, { 0x28531F, 0x248CFA }, { 0x285346, 0x248D22 }, { 0x28536D, 0x248D47 }, { 0x285394, 0x248D6F }, { 0x2853C2, 0x248D9B },
+    { 0x2853EB, 0x248DBD }, { 0x285419, 0x248DE2 }, { 0x28544A, 0x248E11 }, { 0x28547D, 0x248E36 }, { 0x2854AF, 0x248E57 }, { 0x2854D6, 0x248E79 },
+    { 0x285547, 0x248EE4 }, { 0x28563D, 0x248FDF }, { 0x28577A, 0x249116 }, { 0x28552B, 0x248EC8 }, { 0x285556, 0x248EF3 }, { 0x285621, 0x248FC3 },
+    { 0x28564C, 0x248FEE }, { 0x28575E, 0x2490FA }, { 0x285789, 0x249125 }, { 0x286010, 0x249930 }, { 0x286100, 0x249A20 }, { 0x286360, 0x249C90 },
+    { 0x286496, 0x249DC6 }, { 0x28649D, 0x249DCD }, { 0x2864A6, 0x249DD6 }, { 0x28D310, 0x24A0F0 }, { 0x28E160, 0x24B100 }, { 0x28E9AD, 0x24B8A9 },
+    { 0x28E9C3, 0x24B8BE }, { 0x28E9D8, 0x24B8D4 }, { 0x28EB83, 0x24BA5C }, { 0x28F080, 0x24BC20 }, { 0x28F8C0, 0x24C350 }, { 0x28FB10, 0x24C590 },
+    { 0x290BA0, 0x2CDDA0 },
+};
 static int g_build = PAR_273_50;
 void par_273_set_build(int build) { g_build = build; }
 int par_273_build(void) { return g_build; }
+int par_273_fp(void) { return g_build == PAR_273_57 || g_build == PAR_273_281; }
 unsigned par_273_rva(unsigned rva)
 {
     if (g_build == PAR_273_50) return rva;
     if (g_build == PAR_273_57) { for (unsigned i = 0; i < sizeof(g_57) / sizeof(g_57[0]); ++i) if (g_57[i].a50 == rva) return g_57[i].a57; return 0; }
+    if (g_build == PAR_273_281) { for (unsigned i = 0; i < sizeof(g_281) / sizeof(g_281[0]); ++i) if (g_281[i].a50 == rva) return g_281[i].a57; return 0; }
     for (unsigned i = 0; i < sizeof(g_28) / sizeof(g_28[0]); ++i) if (rva >= g_28[i].lo && rva < g_28[i].hi) return rva + g_28[i].delta;
     return 0;
 }
@@ -490,8 +512,8 @@ void par_273_install(unsigned char* base)
     // 2.7.3.57: the same code with a frame pointer (push ebp / mov ebp,esp / push ecx / push esi = 5 whole bytes to take for the detour)
     static const unsigned char sig_crc57[] = { 0x55, 0x8B, 0xEC, 0x51, 0x56, 0x8B, 0x75, 0x08, 0x8B, 0xC6, 0xC1, 0xE8, 0x18, 0x50, 0x8D, 0x4D, 0xFC };
     static const unsigned char sig_bit57[] = { 0x55, 0x8B, 0xEC, 0x0F, 0xB6, 0x4D, 0x0C, 0x8B, 0x45, 0x08, 0xC1, 0xE1, 0x08, 0x31, 0x08 };   // state ^= byte << 8
-    int b57 = par_273_build() == PAR_273_57;
-    int crc_ok = (b57 ? !memcmp(base + RVA_CRC, sig_crc57, sizeof(sig_crc57)) && !memcmp(base + RVA_CRCBIT, sig_bit57, sizeof(sig_bit57)) && *(unsigned*)(base + RVA_CRCBIT + 0x1E) == 0x1021
+    int b57 = par_273_fp(), b281 = par_273_build() == PAR_273_281;    // 2.8.1: par_281_hash.c has both CRCs (the cell hash and the scene's byte step)
+    int crc_ok = !b281 && (b57 ? !memcmp(base + RVA_CRC, sig_crc57, sizeof(sig_crc57)) && !memcmp(base + RVA_CRCBIT, sig_bit57, sizeof(sig_bit57)) && *(unsigned*)(base + RVA_CRCBIT + 0x1E) == 0x1021
                       : !memcmp(base + RVA_CRC, sig_crc, sizeof(sig_crc)) && !memcmp(base + RVA_CRCBIT, sig_bit, sizeof(sig_bit)) && *(unsigned*)(base + RVA_CRCBIT + 0x1B) == 0x1021)
               && call_to(base, R273(0x284745), RVA_CRC) && call_to(base, R273(0x2847C5), RVA_CRC);
     int floor_ok = !memcmp(base + RVA_FLOOR, sig_floor, sizeof(sig_floor)) && call_to(base, RVA_FLOOR + 0x13, RVA_CTRLFP)
@@ -507,6 +529,10 @@ void par_273_install(unsigned char* base)
     par_273_nbr_install(base, g_ctl->dir);                               // SPH neighbour search on several threads (par_273_nbr.c)
     par_273_dyn_install(base, g_ctl->dir);                               // SPH density pass on several threads, same result (par_273_dyn.c)
     par_273_coll_install(base, g_ctl->dir);                              // skips collision tests that cannot reach (par_273_coll.c)
+    if (b281) {                                                          // 2.8.1.57 / .58: the exact hooks only; Mode 3 and its budget are Cryostasis's
+        logf_("par/273: on 2.8.1 the CRCs are par_281_hash.c's and the neighbour search par_281_nbr.c's; CRT floor original (not mapped); Mode 3 not offered on this core");
+        return;
+    }
     half_install(base);                                                  // Mode 3: fluids every other frame at twice the timestep (off by default)
     { char p[MAX_PATH * 2]; wsprintfA(p, "%spar_nocryomode3.txt", g_ctl->dir);
       extern int par_273_nbr_mode3_ok(void);
