@@ -2338,7 +2338,7 @@ namespace UnhobbleX
         void Connect()
         {
             adminGame = null; if (hobble != null) hobble.AdminGame = null;
-            foreach (var nm in new[] { "Borderlands2", "metro2033", "MetroLL", "mafia2", "ShippingPC-BmGame", "BatmanAC", "MirrorsEdge", "cryostasis", "AliceMadnessReturns", "minisim", "fpstest" })       // minisim / fpstest = my test harnesses
+            foreach (var nm in new[] { "Borderlands2", "metro2033", "MetroLL", "mafia2", "ShippingPC-BmGame", "BatmanAC", "TheBureau", "MirrorsEdge", "cryostasis", "AliceMadnessReturns", "minisim", "fpstest" })       // minisim / fpstest = my test harnesses
                 foreach (var p in Process.GetProcessesByName(nm))
                     using (p)
                     {
@@ -2803,6 +2803,7 @@ namespace UnhobbleX
             if (n.StartsWith("metroll")) return "Metro: Last Light";
             if (n.StartsWith("shippingpc-bmgame")) return "Batman: Arkham Asylum";
             if (n.StartsWith("batmanac")) return "Batman: Arkham City";
+            if (n.StartsWith("thebureau")) return "The Bureau: XCOM Declassified";
             if (n.StartsWith("mafia2")) return "Mafia II";
             if (n.StartsWith("mirrorsedge")) return "Mirror's Edge";
             if (n.StartsWith("cryostasis")) return "Cryostasis";

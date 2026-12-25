@@ -26,6 +26,7 @@
 #define PC_GAME_MAFIA    6
 #define PC_GAME_ARKHAM_CITY 7     // Batman: Arkham City (par_bl2.c collision and SPH)
 #define PC_GAME_ALICE    8          // Alice: Madness Returns (par_bl2.c collision and SPH on its Arkham City-like core; docs/ALICE_MADNESS_RETURNS_AUDIT.md)
+#define PC_GAME_BUREAU   9        // The Bureau: XCOM Declassified (par_bl2.c collision and SPH)
 
 #define PC_FLAG_PAR      1                  // step ran in parallel
 #define PC_FLAG_SMALL    2                  // hook on, but too little work: ran serially
@@ -83,7 +84,7 @@ typedef struct ParCtl {
     float last_wall_ms, last_work_ms, last_maxthr_ms, last_pred_ms;                 // 0x70
     float avg_par_ms, avg_off_ms, avg_small_ms, avg_speedup;                        // 0x80
     float avg_eff, peak_work_ms, peak_wall_ms;                                     // 0x90
-    unsigned last_kind; // 0x9C (formerly reserved): 0 fluid packets, 1 cloth objects
+    unsigned last_kind; // 0x9C (formerly reserved): 0 fluid packets, 1 cloth objects, 2 APEX field samplers and particles
     unsigned hist_total;                                                            // 0xA0
     unsigned cloth_single, cloth_below, cloth_unsup, cloth_shared, cloth_noscale;   // 0xA4 (formerly reserved): why a cloth step stayed serial; parallel steps that shared the workers with another system
     unsigned overlay_mode;                                                          // 0xB8  (UI <-> loader, both may write it) in-game overlay: 0 off, 1 simple (par_overlay.h OVL_MODE_*)
@@ -216,6 +217,8 @@ void par_ctl_push(unsigned flags, double ms);                                   
 void par_ctl_mark_working(void);                                                // first parallel step: unhobblex_working.txt for the panel (par_ctl_push calls it)
 void par_ctl_last_parallel(unsigned packets, unsigned particles, unsigned tasks, unsigned woken,
                            double wall_ms, double work_ms, double maxthr_ms, double pred_ms, int threads);
+void par_ctl_last_parallel_kind(unsigned kind, unsigned packets, unsigned particles, unsigned tasks, unsigned woken,
+                                double wall_ms, double work_ms, double maxthr_ms, double pred_ms, int threads);   // kind as in last_kind
 void par_ctl_fluid(unsigned method, unsigned flags);                            // createFluid statistics
 void par_ctl_fps_log_poll(void);                                                 // optional frame-rate log line (PXPAR_FPS_LOG seconds), polled by par_fps.c
 // Slow-frame log (PXPAR_SLOW_FRAME_MS = 5-500, with PXPAR_FPS_LOG): physics time per presented frame. Wrapping microsecond counters, added to by
