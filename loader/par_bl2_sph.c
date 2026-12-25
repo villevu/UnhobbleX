@@ -31,6 +31,11 @@
 
 extern void logf_(const char* fmt, ...);
 extern int par_core_file_matches(HMODULE core, unsigned bytes, unsigned expected_crc);
+// par_bl2_sph_pairs.c: the pair loops of one cell, several pairs at a time, with the same results
+extern void par_sph_pairs_init(void);
+extern int par_sph_pairs(unsigned flag, void* obj, const void* cell, const unsigned short* A, const unsigned short* B, const float* pb, const unsigned* table);
+extern int par_sph_pairs_large(unsigned count, const unsigned short* B);       // large enough for other threads to help
+extern void par_sph_pairs_help(void);
 
 typedef struct SphBuild {
     unsigned site_pass, pass, site_p2, p2, site_cell1, site_cell2, cell, site_tail, tail, table;
@@ -41,6 +46,10 @@ static const SphBuild sph_city = { 0x0C21E7, 0x0A9BC0, 0x0A9BEB, 0x0A99F0, 0x0A9
 // Alice: Madness Returns: City's RVAs moved by -0x43720 (each call site checked to reach its target; the 26 x 0x50-byte neighbour table is City's
 // byte for byte).  docs/ALICE_MADNESS_RETURNS_AUDIT.md
 static const SphBuild sph_alice = { 0x07EAC7, 0x0664A0, 0x0664CB, 0x0662D0, 0x066469, 0x06637D, 0x0656E0, 0x0663B2, 0x065440, 0x34BAC8, 0x6C };
+// The Bureau: XCOM Declassified's 2.8.4.8 core, built with BL2's compiler: BL2's passes at other addresses.
+static const SphBuild sph_bureau = { 0x0B0A17, 0x08D5E0, 0x08D60B, 0x08D410, 0x08D5A9, 0x08D4BD, 0x08C830, 0x08D4F2, 0x08C580, 0x2B3A80, 0x74 };
+// Borderlands: The Pre-Sequel's core: BL2's passes again, close to The Bureau's addresses.
+static const SphBuild sph_tps = { 0x0B0B27, 0x08D6D0, 0x08D6FB, 0x08D500, 0x08D699, 0x08D5AD, 0x08C920, 0x08D5E2, 0x08C670, 0x2B4A80, 0x74 };
 #define NREC            26
 #define BBYTES          0x18A
 #define BSTRIDE         ((BBYTES + 15) & ~15)
@@ -75,14 +84,19 @@ static int g_maxlev;
 // ---- worker pool (workers spin ~300 us after a job, then sleep on an event)
 typedef struct SJob {
     int n; QCell* q; volatile LONG* pred; const int* succ_start; const int* succ; volatile LONG* ready; unsigned short cw; unsigned csr;
-    volatile LONG head, tail, completed, finished; volatile LONGLONG work, idle; LONGLONG* tt;
+    volatile LONG head, tail, completed, finished, large; volatile LONGLONG work, idle; LONGLONG* tt;
 } SJob;
 typedef struct SWorker { HANDLE th, go; SJob* volatile job; volatile LONG ticket, sleeping; } SWorker;
 static SWorker g_w[MAXW]; static int g_nw; static volatile LONG g_quit;
 static SJob g_job;
 
+static int is_large(const QCell* c) { return par_sph_pairs_large(*(const unsigned short*)((const unsigned char*)c->cell + 6), (const unsigned short*)c->B); }
+static volatile LONG g_large_cells, g_original_cells;
+
 static void run_cell(const QCell* c)
 {
+    if (par_sph_pairs(c->flag, c->obj, c->cell, (const unsigned short*)c->A, (const unsigned short*)c->B, (const float*)c->pb, g_tab)) return;
+    _InterlockedIncrement(&g_original_cells);
     unsigned a[5]; void* pb = c->pb; void* fn = g_real_cell;
     a[0] = c->flag; a[1] = (unsigned)(size_t)c->obj; a[2] = (unsigned)(size_t)c->cell; a[3] = (unsigned)(size_t)c->A; a[4] = (unsigned)(size_t)c->B;
     __asm {
@@ -100,13 +114,15 @@ static void run_tasks(SJob* j)
 {
     unsigned spins = 0; LONGLONG work = 0, idle = 0; LARGE_INTEGER i0 = { 0 };
     for (;;) {
-        LONG h = j->head; if (h >= j->n) break;
+        LONG h = j->head;
+        if (h >= j->n) { if (j->large <= 0) break; par_sph_pairs_help(); _mm_pause(); continue; }       // nothing left to start, but a large cell may still need help
         LONG t = j->ready[h];
-        if (t < 0) { if (!i0.QuadPart) QueryPerformanceCounter(&i0); _mm_pause(); if (++spins > g_spin) { if (g_yield) Sleep(0); else SwitchToThread(); spins = 0; } continue; }
+        if (t < 0) { if (!i0.QuadPart) QueryPerformanceCounter(&i0); if (j->large > 0) par_sph_pairs_help(); _mm_pause(); if (++spins > g_spin) { if (g_yield) Sleep(0); else SwitchToThread(); spins = 0; } continue; }
         if (i0.QuadPart) { LARGE_INTEGER i1; QueryPerformanceCounter(&i1); idle += i1.QuadPart - i0.QuadPart; i0.QuadPart = 0; }       // nothing ready: a running cell has to finish first
         if (_InterlockedCompareExchange(&j->head, h + 1, h) != h) continue;
         LARGE_INTEGER a, b; QueryPerformanceCounter(&a);
         run_cell(&j->q[t]);
+        if (is_large(&j->q[t])) { _InterlockedDecrement(&j->large); _InterlockedIncrement(&g_large_cells); }
         QueryPerformanceCounter(&b); work += b.QuadPart - a.QuadPart; j->tt[t] = b.QuadPart - a.QuadPart;
         if ((b.QuadPart - a.QuadPart) / g_freq_us > 3000.0) { const QCell* qc = &j->q[t]; SLOWLOG("par/sph: SLOW task %d: %.2f ms (pass %u, cell count %u, B188 %u, kind %d) on thread %lu", (int)t, (double)(b.QuadPart - a.QuadPart) / g_freq_us / 1000.0, qc->flag, (unsigned)*(const unsigned short*)((const unsigned char*)qc->cell + 6), (unsigned)*(const unsigned short*)(qc->B + 0x188), qc->kind, GetCurrentThreadId()); }
         for (int e = j->succ_start[t]; e < j->succ_start[t + 1]; ++e) {
@@ -486,7 +502,8 @@ static void sph_flush(void)
     int city_dense = 0;
     if (g_city_approx_active && helpers >= 1)
         for (int i = 0; i < n && !city_dense; ++i) city_dense = *(const unsigned short*)((const unsigned char*)g_q.c[i].cell + 6) > g_city_approx_chunk;
-    if ((n < MIN_CELLS && !city_dense) || helpers < 1) { run_serial(n, t0); return; }
+    int large = 0; for (int i = 0; i < n; ++i) large += is_large(&g_q.c[i]);
+    if ((n < MIN_CELLS && !city_dense && !large) || helpers < 1) { run_serial(n, t0); return; }
     int ranges_enabled = 0;
     int nt = make_tasks(n, &ranges_enabled);
     int ne = 0, nlev = 0;
@@ -504,11 +521,13 @@ static void sph_flush(void)
     int nr = 0;
     for (int i = 0; i < nt; ++i) if (g_pred[i] == 0) g_ready[nr++] = i;
     j->tail = nr;
+    j->large = 0; for (int i = 0; i < nt; ++i) j->large += is_large(&g_t[i]);
     j->head = 0; j->completed = 0; j->finished = 0; j->work = 0; j->idle = 0; j->tt = g_tt;
     { unsigned short cw; __asm { fnstcw cw } j->cw = cw; j->csr = _mm_getcsr(); }
     int h = helpers; if (city_dense) { if (h > nt - 1) h = nt - 1; } else if (h > nt / 8) h = nt / 8;    // chunk tasks are few and large: one thread each
     if (h > MAXW) h = MAXW;
     { int width = nt / nlev; if (h > width) h = width; }                 // the graph cannot keep more threads busy than tasks / critical path
+    if (j->large && h < 5) h = helpers < 5 ? helpers : 5;                   // they share the pairs of a large cell; more than 5 add little
     if (h < 1) h = 1;
     if (g_nw < helpers) ensure_pool(helpers);                             // the whole pool at once, the first time SPH work shows up (not one thread at a time during play)
     if (h > g_nw) h = g_nw;
@@ -665,7 +684,8 @@ static __declspec(naked) void thunk_cell(void)                        // replace
 // ---- install
 void par_bl2_sph_install(unsigned char* base, int stats, int game)
 {
-    const SphBuild* b = game == PC_GAME_ARKHAM_CITY ? &sph_city : game == PC_GAME_ALICE ? &sph_alice : &sph_bl2;
+    const SphBuild* b = game == PC_GAME_ARKHAM_CITY ? &sph_city : game == PC_GAME_ALICE ? &sph_alice : game == PC_GAME_BUREAU ? &sph_bureau :
+                         game == PC_GAME_TPS ? &sph_tps : &sph_bl2;
     char p[MAX_PATH * 2]; snprintf(p, sizeof(p), "%spar_nosph.txt", g_ctl->dir);
     if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES || (GetEnvironmentVariableA("PXPAR_NOSPH", p, 4) && p[0] == '1')) { logf_("par/sph: disabled (par_nosph.txt / PXPAR_NOSPH)"); return; }
     g_stats = stats; g_nosplit = 1;                                          // splitting a cell into per-list tasks is correct (hash-verified) but gained almost nothing: opt-in with PXPAR_SPHSPLIT=1
@@ -721,6 +741,9 @@ void par_bl2_sph_install(unsigned char* base, int stats, int game)
       VirtualProtect(base + lo, hi - lo, old, &ignored);
       FlushInstructionCache(GetCurrentProcess(), base + lo, hi - lo);
     }
+    snprintf(p, sizeof(p), "%spar_nosphpairs.txt", g_ctl->dir);
+    if (game == PC_GAME_ALICE) logf_("par/sph: original pair loops (the faster ones are checked on the cores of Borderlands 2, the Pre-Sequel, The Bureau and Arkham City only)");
+    else if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) par_sph_pairs_init(); else logf_("par/sph: original pair loops (par_nosphpairs.txt)");
     g_on = 1;
     if (g_city_trace) city_install_wait_trace(base);
     logf_("par/sph: SPH passes hooked (cells of a pass are queued, ordered into conflict levels and run on the thread pool)");
@@ -730,8 +753,8 @@ void par_bl2_sph_report(void)
 {
     if (!g_on) return;
     if (g_flushes_par || g_flushes_ser || g_passes_busy)
-        logf_("par/sph: %lld parallel flushes (avg %.0f cells, critical path %.1f, wall %.2f ms incl. %.2f ms setup, work %.2f ms = x%.1f), %lld serial flushes, %ld busy passes, max levels %d, plan mismatches %d",
+        logf_("par/sph: %lld parallel flushes (avg %.0f cells, critical path %.1f, wall %.2f ms incl. %.2f ms setup, work %.2f ms = x%.1f), %lld serial flushes, %ld busy passes, max levels %d, plan mismatches %d, %ld large cells, %ld cells by the original code",
               g_flushes_par, g_flushes_par ? (double)g_cells_par / g_flushes_par : 0.0, g_flushes_par ? (double)g_levels_total / g_flushes_par : 0.0,
               g_flushes_par ? g_wall_us / g_flushes_par / 1000.0 : 0.0, g_flushes_par ? g_build_us / g_flushes_par / 1000.0 : 0.0,
-              g_flushes_par ? g_work_us / g_flushes_par / 1000.0 : 0.0, g_wall_us > 0 ? g_work_us / g_wall_us : 0.0, g_flushes_ser, (long)g_passes_busy, g_maxlev, g_exact_fail);
+              g_flushes_par ? g_work_us / g_flushes_par / 1000.0 : 0.0, g_wall_us > 0 ? g_work_us / g_wall_us : 0.0, g_flushes_ser, (long)g_passes_busy, g_maxlev, g_exact_fail, (long)g_large_cells, (long)g_original_cells);
 }
