@@ -6,7 +6,7 @@
 
 ## Build
 
-Use Windows with Visual Studio 2022 and the Desktop development with C++ workload. The loader is 32-bit native code; the WinForms panel targets .NET Framework 4.x and uses Windows PowerShell for its scene and setup scripts. Development and release validation have concentrated on Windows 11.
+Use Windows with Visual Studio 2022 and the Desktop development with C++ workload. The loader is 32-bit native code, plus one 64-bit DLL for Mafia II: Definitive Edition; the WinForms panel targets .NET Framework 4.x and uses Windows PowerShell for its scene and setup scripts. Development and release validation have concentrated on Windows 11.
 
 From the source root:
 
@@ -23,6 +23,7 @@ No NVIDIA SDK or game binaries are needed to build the public application. The S
 | Path | Purpose |
 | --- | --- |
 | `loader/` | Native loader, core-specific hooks, scheduling, effects bridges, telemetry and overlay. |
+| `loader/mafia2de.c` | The 64-bit module for Mafia II: Definitive Edition, built by `loader/build_mafia2de.bat` (called from `loader/build.bat`) as `loader/mafia2de/version.dll`. PhysX is compiled into that game's exe, so the module loads as `version.dll` and patches the exe in memory. An empty `par_verify.txt` next to it recomputes every parallel particle step with the game's own code and logs differences (slow). Threaded cloth is checked by `scripts/build_mafia2de_cloth_test.bat "<game>\pc"`: it runs the PhysX inside a copy of the exe, without starting the game, and compares every cloth particle of a serial and a threaded scene bit for bit. |
 | `tools/UnhobbleX/` | Panel, game discovery/setup, mode logic, scenes and benchmarks. |
 | `SceneCatalog.json` and `scripts/` | Scene definitions, setup/launch helpers and recorded demo takes; the release ships them in `UnhobbleX-files` next to the panel, plus the few synthetic regression tests the release checks run. |
 | `assets/` | Reviewed icon, logo and sound inputs. |

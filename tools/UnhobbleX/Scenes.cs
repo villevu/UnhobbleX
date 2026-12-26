@@ -102,7 +102,7 @@ namespace UnhobbleX
 
         const string TakesFolder = @"scripts\takes";
         // The files a scene or game setup script may use, in the layout of UnhobbleX-files (and the source tree).
-        static readonly string[] SceneFiles = { "SceneCatalog.json", @"loader\PhysXLoader.dll", @"tools\SceneDisplay.ps1", @"tools\GamePaths.ps1",
+        static readonly string[] SceneFiles = { "SceneCatalog.json", @"loader\PhysXLoader.dll", @"loader\mafia2de\version.dll", @"tools\SceneDisplay.ps1", @"tools\GamePaths.ps1",
             @"tools\PhysXCallCapture.cs", @"tools\me_glass_asset.ps1", @"tools\me_flyby_full.ps1",
             @"scripts\FixPhysx_SceneLauncher.ps1", @"scripts\ArkhamGOTY_Benchmark_Direct_TEST.ps1", @"scripts\ArkhamCity_Benchmark.ps1",
             @"scripts\BL2_StressScene.ps1", @"scripts\BL2_EnableEnhanced.ps1", @"scripts\Cryo_TestScene.ps1", @"scripts\Alice_TestScene.ps1", @"scripts\Mafia2_TestMode3.ps1",

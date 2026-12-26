@@ -21,6 +21,7 @@ sdk34/
 dist/
 loader/PhysXLoader.dll
 loader/PhysXLoader.dll.*
+loader/mafia2de/
 loader/par_sound.res
 loader64/DINPUT8.dll
 *.dll.before_*

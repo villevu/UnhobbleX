@@ -24,6 +24,8 @@ namespace UnhobbleX
         public string Name, SteamDir, Tail, Exe; public int AppId;
         public bool LocalCore;                      // the game ships its own PhysXCore.dll next to the loader (else: the installed PhysX runtime)
         public bool SystemLoader;                   // original install may have no local loader DLL
+        public string Loader = "PhysXLoader.dll";   // the DLL UnhobbleX puts into the game folder
+        public string LoaderSource = @"loader\PhysXLoader.dll";   // where it is in UnhobbleX-files
         public string RuntimeVersion = "2.8.3";
         public bool Cloth;                          // report whether this supported core threads cloth
         public string Args;                         // command line for "Start game" outside Steam
@@ -58,7 +60,7 @@ namespace UnhobbleX
         public string Working;                      // when unhobblex_working.txt was written (a step ran on several threads), or null
         public bool LastRunNoWork;                  // latest checked log did not confirm parallel work (diagnostic, not a fault)
         public string LoaderDir { get { return Def.LoaderSub == null ? Dir : Path.Combine(Dir, Def.LoaderSub); } }   // our loader, its log and its settings files
-        public string LoaderPath { get { return Path.Combine(LoaderDir, "PhysXLoader.dll"); } }
+        public string LoaderPath { get { return Path.Combine(LoaderDir, Def.Loader); } }
     }
 
     public class NoBackupException : Exception { public NoBackupException(string m) : base(m) { } }
@@ -78,6 +80,9 @@ namespace UnhobbleX
                           Effects = "debris, particles and cloth", EffectsPartial = "debris and particles", Hint = "Options → Display → APEX PhysX: Medium or High" },
             new GameDef { Name = "Mafia II Public Demo", SteamDir = "Mafia II - Public Demo", Tail = "pc", Exe = "mafia2.exe", AppId = 50280, Cloth = true, Bundled = @"..\3rd\PhysX_9.10.0513_SystemSoftware.msi",
                           Effects = "debris, particles and cloth", EffectsPartial = "debris and particles", Hint = "Options → Display → APEX PhysX: Medium or High" },
+            // 64-bit, with PhysX 2.8.3 compiled into the exe: UnhobbleX comes in as version.dll, which the exe loads, and patches the exe in memory (loader/mafia2de.c)
+            new GameDef { Name = "Mafia II: Definitive Edition", SteamDir = "Mafia II Definitive Edition", Tail = "pc", Exe = "Mafia II Definitive Edition.exe", AppId = 1030830, SystemLoader = true,
+                          Loader = "version.dll", LoaderSource = @"loader\mafia2de\version.dll", Effects = "debris, particles and cloth", Hint = "the game's display settings → APEX PhysX" },
             new GameDef { Name = "Batman: Arkham Asylum GOTY", SteamDir = "Batman Arkham Asylum GOTY", Tail = "Binaries", Exe = "ShippingPC-BmGame.exe", AppId = 35140, SystemLoader = true, RuntimeVersion = "2.8.1", Cloth = true, Bundled = @"..\redist\PhysX_9.08.14_9.09.0814_SystemSoftware.exe",
                           Effects = "debris, particles and cloth", EffectsPartial = "debris and particles", Hint = "Options → Graphics → PhysX: Normal or High" },
             // its own 2.8.4 core in Binaries\Win32 (collision and SPH; docs/ARKHAM_CITY_AUDIT.md)
@@ -135,7 +140,7 @@ namespace UnhobbleX
         const string Marker = "physx_loader attach";       // log text every build of our loader contains
 
         // ---------------------------------------------------------------- our loader
-        static byte[] loader; static bool loaderTried;
+        static readonly Dictionary<string, byte[]> loaders = new Dictionary<string, byte[]>();
         static readonly object loaderGate=new object();
 
         // BL2's Enhanced effects run in the loader (loader/par_bl2_live.c).  They used to be an add-on mod for the BL2 mod SDK; one of those that is still installed would
@@ -144,18 +149,19 @@ namespace UnhobbleX
         {
             try { return File.Exists(Path.Combine(gameDirectory, @"..\..\sdk_mods\unhobblex_effects\unhobblex.install.json")); } catch (Exception) { return false; }
         }
-        public static byte[] OurLoader()
+        public static byte[] OurLoader(GameDef d)
         {
             lock(loaderGate) {
-            if (loaderTried) return loader;
-            loaderTried = true;
+            byte[] loader;
+            if (loaders.TryGetValue(d.LoaderSource, out loader)) return loader;
             try
             {
                 // UnhobbleX-files\loader in the release ZIP, loader\ in a source checkout (see AppFiles).
-                string folder = AppFiles.Root, p = folder == null ? null : Path.Combine(folder, @"loader\PhysXLoader.dll");
+                string folder = AppFiles.Root, p = folder == null ? null : Path.Combine(folder, d.LoaderSource);
                 if (p != null && File.Exists(p)) { var b = File.ReadAllBytes(p); if (IsOurs(b)) loader = b; }
             }
             catch (Exception) { }
+            loaders[d.LoaderSource] = loader;
             return loader;
             }
         }
@@ -461,7 +467,7 @@ namespace UnhobbleX
             if (g.Dir == null) { g.State = LoaderState.Missing; g.SetupIncomplete = false; return g; }
             try
             {
-                byte[] cur = File.ReadAllBytes(g.LoaderPath), ours = OurLoader();
+                byte[] cur = File.ReadAllBytes(g.LoaderPath), ours = OurLoader(g.Def);
                 g.State = !IsOurs(cur) ? LoaderState.Original : (ours != null && !Same(cur, ours)) ? LoaderState.Outdated : LoaderState.Current;
             }
             catch (Exception) { g.State = LoaderState.Original; }
@@ -958,6 +964,18 @@ namespace UnhobbleX
             catch (Exception) { return ""; }
         }
 
+        // Link time and image size of an exe: what loader/mafia2de.c checks before it patches anything.
+        const ulong Mafia2DeExe = 0x5EE8BA60UL << 32 | 0x3898000;
+        static ulong PeIdentity(string exe)
+        {
+            using (var r = new BinaryReader(new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
+            {
+                r.BaseStream.Position = 0x3C; int pe = r.ReadInt32();
+                r.BaseStream.Position = pe + 8; ulong time = r.ReadUInt32();
+                r.BaseStream.Position = pe + 24 + 56; return time << 32 | r.ReadUInt32();
+            }
+        }
+
         static bool MatchesRuntime(string path, string expected)
         {
             using (var file = File.OpenRead(path))
@@ -971,6 +989,13 @@ namespace UnhobbleX
             g.CoreOk = false; g.RuntimeMissing = false;
             try
             {
+                if (g.Def.Loader == "version.dll")
+                {
+                    g.CoreOk = PeIdentity(Path.Combine(g.Dir, g.Def.Exe)) == Mafia2DeExe;
+                    g.CoreText = g.CoreOk ? "Verified game build: particle collision and cloth threading. The game always runs its PhysX on the CPU, whatever the NVIDIA setting says."
+                                          : "This build of the game is one UnhobbleX does not know: it will change nothing.";
+                    return;
+                }
                 string local = Path.Combine(g.Dir, "PhysXCore.dll");
                 if (g.Def.LocalCore)
                 {
@@ -1057,13 +1082,13 @@ namespace UnhobbleX
 
         static string Backup(GameInfo g)
         {
-            foreach (var n in new[] { "PhysXLoader.dll.orig", "PhysXLoader.dll.orig_bl2" }) { string p = Path.Combine(g.LoaderDir, n); if (File.Exists(p)) return p; }
+            foreach (var n in new[] { g.Def.Loader + ".orig", "PhysXLoader.dll.orig_bl2" }) { string p = Path.Combine(g.LoaderDir, n); if (File.Exists(p)) return p; }
             return null;
         }
 
         static bool AddedLoader(GameInfo g)
         {
-            return g.Def.SystemLoader && File.Exists(Path.Combine(g.LoaderDir, AddedLoaderMarker));
+            return g.Def.SystemLoader && (g.Def.Loader == "version.dll" || File.Exists(Path.Combine(g.LoaderDir, AddedLoaderMarker)));     // no game ships a version.dll: it is always an added one
         }
 
         // ---------------------------------------------------------------- the game's own PhysX
@@ -1183,19 +1208,19 @@ namespace UnhobbleX
         }
         public static void Install(GameInfo g)
         {
-            byte[] ours = OurLoader();
-            if (ours == null) throw new InvalidOperationException("This build of the panel does not contain the loader. Put PhysXLoader.dll (from the UnhobbleX download) next to this program.");
+            byte[] ours = OurLoader(g.Def);
+            if (ours == null) throw new InvalidOperationException("This build of the panel does not contain the loader. Put " + g.Def.Loader + " (from the UnhobbleX download) next to this program.");
             Inspect(g);
             if (g.Running) throw new InvalidOperationException(g.Def.Name + " is running. Close the game first.");
             if (!File.Exists(g.LoaderPath))
             {
                 if (!g.Def.SystemLoader) throw new FileNotFoundException("The game's PhysXLoader.dll is missing.", g.LoaderPath);
-                if (Backup(g) == null) File.WriteAllText(Path.Combine(g.LoaderDir, AddedLoaderMarker), "No loader was present beside the game's executable. Remove deletes only UnhobbleX's local loader.\r\n");
+                if (Backup(g) == null && !AddedLoader(g)) File.WriteAllText(Path.Combine(g.LoaderDir, AddedLoaderMarker), "No loader was present beside the game's executable. Remove deletes only UnhobbleX's local loader.\r\n");
             }
             else if (g.State == LoaderState.Original)
             {
                 string kept = Backup(g);
-                if (kept == null) File.Copy(g.LoaderPath, Path.Combine(g.LoaderDir, "PhysXLoader.dll.orig"));
+                if (kept == null) File.Copy(g.LoaderPath, Path.Combine(g.LoaderDir, g.Def.Loader + ".orig"));
                 else if (!Same(File.ReadAllBytes(kept), File.ReadAllBytes(g.LoaderPath)))
                 {
                     // The game's own loader is not the one saved earlier (the game was updated, or its files were replaced after UnhobbleX was set up): the file

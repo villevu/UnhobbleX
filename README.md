@@ -50,6 +50,7 @@ UnhobbleX only patches PhysX builds it recognizes and leaves others untouched. E
 | Batman: Arkham Asylum GOTY (Steam) | Particles, fluids and cloth. Minor frame spikes remain. |
 | Batman: Arkham City GOTY (Steam) | Particles, fluids and cloth. Minor frame spikes remain. |
 | Mafia II Classic and Public Demo (Steam) | Particles and cloth. |
+| Mafia II: Definitive Edition (Steam) | Particles and cloth. No UnhobbleX+, overlay, FPS counter or hotkeys; switch modes from the panel. |
 | Mirror's Edge (Steam) | Very fast now overall, let me know if you find any slow spots still. |
 | Cryostasis (Full game + Tech Demo) | Particles and fluids. Start the full game from UnhobbleX. |
 

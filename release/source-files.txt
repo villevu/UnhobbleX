@@ -41,6 +41,8 @@ loader/bl2_liquid_reserve.h
 loader/bl2_liquid_w1.h
 loader/bl2_simple_liquid.h
 loader/build.bat
+loader/build_mafia2de.bat
+loader/mafia2de.c
 loader/mafia_cloth_policy.h
 loader/mafia_debris_sleep.cpp
 loader/mafia_particle_inventory.cpp
@@ -140,7 +142,9 @@ loader/ux_fluid_world.h
 loader/ux_scene_link.h
 loader/ux_trace_format.h
 scripts/Show-OffscreenForm.ps1
+scripts/build_mafia2de_cloth_test.bat
 scripts/build_shortcuts_test.bat
+scripts/mafia2de_cloth_test.c
 scripts/mode_switch_test.cs
 scripts/shortcuts_test.c
 scripts/test_game_paths.ps1
