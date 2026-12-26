@@ -66,6 +66,7 @@ loader/par_273.h
 loader/par_273_coll.c
 loader/par_273_dyn.c
 loader/par_273_nbr.c
+loader/par_273_nbr_test.c
 loader/par_280.c
 loader/par_rigid.c
 loader/me_shard_sleep.h

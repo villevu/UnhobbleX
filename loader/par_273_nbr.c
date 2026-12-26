@@ -17,6 +17,13 @@
 //
 // On by default with the hook (an empty par_nonbr.txt keeps it serial). Verification: with an empty par_nbrcheck.txt the original produces the real output
 // and the threaded result is computed as well, compared byte for byte, and logged every few seconds (PXPAR_NBRBREAK breaks it on purpose to test the check).
+//
+// Growing a buffer changes the distance test. The routine keeps radius^2 on the x87 stack at the caller's precision and a float copy of it on its stack
+// (fsts [esp+20h]); every path that grows `out` drops the x87 value (fstp st(0)) and reloads the float copy, so from the first growth on, a pair whose
+// squared distance lies between the two values is decided the other way. A copy that grows its chunk buffer, or an original that would have grown
+// `out` (total >= capacity: it grows when count + 2 >= capacity before an append, from count 0), can therefore give a different list. Such calls are
+// left to the original: the threaded result is used only when no chunk grew and the total stays below the capacity of `out` (nb_exact). The chunk
+// buffers keep what they grew to, and `out` keeps what the original grew it to, so this settles after the first calls.
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -147,7 +154,8 @@ static void ensure_pool(int helpers)
 
 static Out g_chunk[NB_MAXCH];
 static unsigned short* g_check_buf; static unsigned g_check_cap;
-static unsigned long g_checked, g_mismatch, g_skipped; static DWORD g_last_log;
+static unsigned long g_checked, g_mismatch, g_skipped, g_grew; static DWORD g_last_log;
+static unsigned g_chunk_cap0[NB_MAXCH]; static int g_chunk_grew;
 
 // Run the search on the workers; result in g_chunk[0..n). Returns the number of chunks, or 0 when not worth it.
 static int g_nt_on; static LARGE_INTEGER g_nt_mid; static double g_nt_qpf, g_nt_t[3], g_nt_n, g_nt_bytes, g_nt_max; static DWORD g_nt_log;   // PXPAR_NBRTIME (nb_hook_inner)
@@ -169,8 +177,10 @@ static unsigned run_parallel(void* hash, void* parts, float r)
     static unsigned bounds[NB_MAXCH + 1]; unsigned k = 0; unsigned long long acc = 0;
     bounds[0] = 0;
     for (unsigned b = 0; b < nb && k + 1 < n; ++b) { acc += cost[b]; if (acc * n >= (unsigned long long)(k + 1) * total) bounds[++k] = b + 1; }
-    bounds[++k] = g_break ? nb - 1 : nb; n = k;                        // g_break: test of the check itself (PXPAR_NBRBREAK drops the last bucket)
-    for (unsigned i = 0; i < n; ++i) if (g_chunk[i].cap == 0) { g_chunk[i].cap = 1 << 16; g_chunk[i].data = (unsigned short*)malloc(g_chunk[i].cap); }
+    if (bounds[k] < nb) bounds[++k] = nb;                              // the loop may already have ended the last chunk at nb: no empty chunk [nb, nb),
+    if (g_break) bounds[k] = nb - 1;                                   // whose copy would read bucket nb before its end check
+    n = k;                                                             // g_break: test of the check itself (PXPAR_NBRBREAK drops the last bucket)
+    for (unsigned i = 0; i < n; ++i) { if (g_chunk[i].cap == 0) { g_chunk[i].cap = 1 << 16; g_chunk[i].data = (unsigned short*)malloc(g_chunk[i].cap); } g_chunk_cap0[i] = g_chunk[i].cap; }
     Job j; j.hash = hash; j.parts = parts; j.r = r; j.n = n; j.bounds = bounds; j.outs = g_chunk; j.next = 0; j.fn = NULL;
     { unsigned short cw; __asm { fnstcw cw } j.cw = cw; j.csr = _mm_getcsr(); }
     int helpers = threads - 1; ensure_pool(helpers); if (helpers > g_nw) helpers = g_nw;
@@ -180,12 +190,21 @@ static unsigned run_parallel(void* hash, void* parts, float r)
     run_chunks(&j, 0);
     HANDLE hs[NB_MAXW]; for (int i = 0; i < helpers; ++i) hs[i] = g_w[i].done;
     if (helpers) WaitForMultipleObjects((DWORD)helpers, hs, TRUE, INFINITE);
+    g_chunk_grew = 0; for (unsigned i = 0; i < n; ++i) g_chunk_grew |= g_chunk[i].cap != g_chunk_cap0[i];
     return n;
+}
+
+// 1 when the n chunks of the last run_parallel are exactly what the original writes into a list of capacity `cap`: no chunk grew its buffer, and the
+// original would not have grown its own (see the top of the file: a growth switches the distance test to the float radius^2).
+static int nb_exact(unsigned n, unsigned cap)
+{
+    unsigned total = 0; for (unsigned i = 0; i < n; ++i) total += g_chunk[i].count;
+    return !g_chunk_grew && total < cap;
 }
 
 // Copy the chunks into the game's `out`. It is grown through the game's allocator straight to the capacity the original reaches by doubling (it grows
 // whenever count + 2 >= capacity before an append, so it ends at the first doubling above the total); the old contents need not be kept, the original
-// starts `out` at count 0.
+// starts `out` at count 0. (Only called after nb_exact, so `out` is already big enough; the growth is kept for safety.)
 static void merge(Out* out, unsigned n)
 {
     unsigned total = 0; for (unsigned i = 0; i < n; ++i) total += g_chunk[i].count;
@@ -701,7 +720,8 @@ static void __fastcall nb_hook_inner(void* hash, void* edx, Out* out, void* part
         LARGE_INTEGER t0, t2; if (g_nt_on) QueryPerformanceCounter(&t0);
         unsigned n = out->cap ? run_parallel(hash, parts, r) : 0;        // capacity 0: the original never grows it - leave that case to the original
         if (n && g_nt_on) QueryPerformanceCounter(&t2);
-        if (n) { merge(out, n); ++g_par; } else { g_orig(hash, NULL, out, parts, r); ++g_skipped; }
+        if (n && nb_exact(n, out->cap)) { merge(out, n); ++g_par; }
+        else { g_orig(hash, NULL, out, parts, r); if (n) ++g_grew; else ++g_skipped; }
         if (n && g_nt_on) {
             LARGE_INTEGER t3; QueryPerformanceCounter(&t3);
             double a = (g_nt_mid.QuadPart - t0.QuadPart) / g_nt_qpf, b = (t2.QuadPart - g_nt_mid.QuadPart) / g_nt_qpf, c = (t3.QuadPart - t2.QuadPart) / g_nt_qpf;
@@ -713,20 +733,22 @@ static void __fastcall nb_hook_inner(void* hash, void* edx, Out* out, void* part
                 g_nt_t[0] = g_nt_t[1] = g_nt_t[2] = g_nt_n = g_nt_bytes = g_nt_max = 0; }
         }
         DWORD now = GetTickCount();
-        if (now - g_last_log > 30000) { g_last_log = now; logf_("par/nbr: %lu calls threaded, %lu serial (small or no capacity)", g_par, g_skipped); }
+        if (now - g_last_log > 30000) { g_last_log = now; logf_("par/nbr: %lu calls threaded, %lu serial (small or no capacity), %lu serial (a buffer grew)", g_par, g_skipped, g_grew); }
         InterlockedExchange(&g_busy, 0);
         return;
     }
+    unsigned cap0 = out->cap;
     g_orig(hash, NULL, out, parts, r);                                  // the real result (verification mode)
     unsigned n = run_parallel(hash, parts, r);
-    if (n) {
+    if (n && !nb_exact(n, cap0)) { ++g_grew; n = 0; }                   // normal mode leaves these to the original: nothing to compare
+    else if (n) {
         unsigned total = 0; for (unsigned i = 0; i < n; ++i) total += g_chunk[i].count;
         int same = total == out->count;
         if (same) { unsigned pos = 0; for (unsigned i = 0; i < n && same; ++i) { same = !memcmp((unsigned char*)out->data + pos, g_chunk[i].data, g_chunk[i].count); pos += g_chunk[i].count; } }
         ++g_checked; if (!same) { if (g_mismatch++ < 5) logf_("par/nbr: MISMATCH: original %u bytes, threaded %u bytes in %u chunks", out->count, total, n); }
-    } else ++g_skipped;
+    } else if (!n) ++g_skipped;
     DWORD now = GetTickCount();
-    if (now - g_last_log > 5000) { g_last_log = now; logf_("par/nbr: check: %lu calls compared, %lu mismatches, %lu too small", g_checked, g_mismatch, g_skipped); }
+    if (now - g_last_log > 5000) { g_last_log = now; logf_("par/nbr: check: %lu calls compared, %lu mismatches, %lu too small, %lu with a buffer that grew", g_checked, g_mismatch, g_skipped, g_grew); }
     InterlockedExchange(&g_busy, 0);
 }
 
