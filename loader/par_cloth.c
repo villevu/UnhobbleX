@@ -389,7 +389,7 @@ static int build_state_range(unsigned char* base)
 static double g_cfreq_us = 1.0;
 static int g_cloth_on;                      // hook installed and not disabled
 static int g_hash_on, g_cstats;
-static int g_clive; // Arkham: report complete cloth stages to the existing live panel
+static int g_clive; // Arkham, Mirror's Edge: report complete cloth stages to the existing live panel
 static volatile LONG g_live_lock;
 // statistics of the step this thread is executing (several scene threads can be inside the hook at once)
 static __declspec(thread) double t_work_us, t_slowest_us, t_lane_us[32];
@@ -1756,6 +1756,7 @@ void par_cloth_install(unsigned char* base, int core_variant_283, int stats)
         snprintf(p, sizeof(p), "%spar_noclothwake.txt", dir); g_wake_born = GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES;
         logf_("cloth: cloths created asleep %s", g_wake_born ? "are woken once while UnhobbleX is on (off mode keeps the game's behaviour)" : "stay asleep (par_noclothwake.txt)");
     }
+    if (cc == &g_coreME) g_clive = 1;                                              // after the wake-up above, which stays Arkham's
     char e[8]; g_hash_on = GetEnvironmentVariableA("PXPAR_CLOTHHASH", e, sizeof(e)) > 0 && e[0] == '1';
     if (GetEnvironmentVariableA("PXPAR_CLOTHMODEL", e, sizeof(e)) > 0) { int mode = atoi(e); if (mode >= 0 && mode <= 2) g_model_mode = mode; }
     GetEnvironmentVariableA("PXPAR_CLOTHDUMP", g_dump_path, sizeof(g_dump_path));
