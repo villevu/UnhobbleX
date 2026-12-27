@@ -14,6 +14,7 @@
 #define PAR_273_50 0                // 3,724,640 bytes, CRC32 B46092B4
 #define PAR_273_28 1                // 4,146,456 bytes, CRC32 528B2226
 #define PAR_273_57 2                // 5,315,112 bytes, CRC32 5C746EF9
+#define PAR_280_ME 3                // Mirror's Edge's bundled 2.8.0.7 (2,976,848 bytes): the cell hash, neighbour search and reorder are the 2.7.3.50 code, moved
 
 void par_273_set_build(int build);  // par.c, once the core file is identified, before anything below is installed
 int par_273_build(void);
