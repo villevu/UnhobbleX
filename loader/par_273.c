@@ -481,28 +481,42 @@ static void half_install(unsigned char* base)
     logf_("par/273: Mode 3 half-rate fluids on (update call at %X -> %X; the step is hooked at the first update)", site, fn);
 }
 
-// `base` = the 2.7.3 core, already identified by file size + CRC32 in par.c.
-void par_273_install(unsigned char* base)
+// Replace the cell-hash CRC at `crc` (bitwise step at `bit`, called from `call1` and `call2`) by the table version. fp = built with a frame pointer
+// (2.7.3.57: push ebp / mov ebp,esp / push ecx / push esi = 5 whole bytes to take for the detour). Returns 0 when the code is not the expected one.
+static int crc_install(unsigned char* base, unsigned crc, unsigned bit, unsigned call1, unsigned call2, int fp)
 {
     static const unsigned char sig_crc[]   = { 0x51, 0x56, 0x8B, 0x74, 0x24, 0x0C, 0x8B, 0xC6, 0xC1, 0xE8, 0x18, 0x50, 0x8D, 0x4C, 0x24, 0x08 };
     static const unsigned char sig_bit[]   = { 0x8B, 0x44, 0x24, 0x04, 0x33, 0xC9, 0x8A, 0x6C, 0x24, 0x08, 0x31, 0x08 };   // state ^= byte << 8
-    static const unsigned char sig_floor[] = { 0x55, 0x8B, 0xEC, 0x51, 0x51, 0x53, 0x56, 0xBE, 0xFF, 0xFF, 0x00, 0x00, 0x56, 0xFF, 0x35 };
-    // 2.7.3.57: the same code with a frame pointer (push ebp / mov ebp,esp / push ecx / push esi = 5 whole bytes to take for the detour)
     static const unsigned char sig_crc57[] = { 0x55, 0x8B, 0xEC, 0x51, 0x56, 0x8B, 0x75, 0x08, 0x8B, 0xC6, 0xC1, 0xE8, 0x18, 0x50, 0x8D, 0x4D, 0xFC };
     static const unsigned char sig_bit57[] = { 0x55, 0x8B, 0xEC, 0x0F, 0xB6, 0x4D, 0x0C, 0x8B, 0x45, 0x08, 0xC1, 0xE1, 0x08, 0x31, 0x08 };   // state ^= byte << 8
-    int b57 = par_273_build() == PAR_273_57;
-    int crc_ok = (b57 ? !memcmp(base + RVA_CRC, sig_crc57, sizeof(sig_crc57)) && !memcmp(base + RVA_CRCBIT, sig_bit57, sizeof(sig_bit57)) && *(unsigned*)(base + RVA_CRCBIT + 0x1E) == 0x1021
-                      : !memcmp(base + RVA_CRC, sig_crc, sizeof(sig_crc)) && !memcmp(base + RVA_CRCBIT, sig_bit, sizeof(sig_bit)) && *(unsigned*)(base + RVA_CRCBIT + 0x1B) == 0x1021)
-              && call_to(base, R273(0x284745), RVA_CRC) && call_to(base, R273(0x2847C5), RVA_CRC);
-    int floor_ok = !memcmp(base + RVA_FLOOR, sig_floor, sizeof(sig_floor)) && call_to(base, RVA_FLOOR + 0x13, RVA_CTRLFP)
-                && *(unsigned short*)(*(unsigned char**)(base + RVA_FLOOR + 0x0F)) == 0x173F;            // the control word it loads: round down
+    if (fp ? memcmp(base + crc, sig_crc57, sizeof(sig_crc57)) || memcmp(base + bit, sig_bit57, sizeof(sig_bit57)) || *(unsigned*)(base + bit + 0x1E) != 0x1021
+           : memcmp(base + crc, sig_crc, sizeof(sig_crc)) || memcmp(base + bit, sig_bit, sizeof(sig_bit)) || *(unsigned*)(base + bit + 0x1B) != 0x1021) return 0;
+    if (!call_to(base, call1, crc) || !call_to(base, call2, crc)) return 0;
     for (unsigned i = 0; i < 256; ++i) {
         unsigned c = i << 8;
         for (int k = 0; k < 8; ++k) c = (c & 0x8000) ? ((c << 1) ^ 0x1021) : (c << 1);
         g_tab[i] = (unsigned short)c;
     }
+    g_crc_orig = (crc_fn)detour(base + crc, fp ? 5 : 6, (void*)crc_fast);
+    return 1;
+}
+
+// Mirror's Edge's bundled 2.8.0.7 core (par_280.c) has the same function.
+void par_me_crc_install(unsigned char* base)
+{
+    int ok = crc_install(base, 0x1B5300, 0x1B5200, 0x1B53C5, 0x1B5445, 0);
+    logf_("par/me: cell-hash CRC %s", g_crc_orig ? "table-driven" : (ok ? "detour failed" : "signature mismatch - original"));
+}
+
+// `base` = the 2.7.3 core, already identified by file size + CRC32 in par.c.
+void par_273_install(unsigned char* base)
+{
+    static const unsigned char sig_floor[] = { 0x55, 0x8B, 0xEC, 0x51, 0x51, 0x53, 0x56, 0xBE, 0xFF, 0xFF, 0x00, 0x00, 0x56, 0xFF, 0x35 };
+    int b57 = par_273_build() == PAR_273_57;
+    int crc_ok = crc_install(base, RVA_CRC, RVA_CRCBIT, R273(0x284745), R273(0x2847C5), b57);
+    int floor_ok = !memcmp(base + RVA_FLOOR, sig_floor, sizeof(sig_floor)) && call_to(base, RVA_FLOOR + 0x13, RVA_CTRLFP)
+                && *(unsigned short*)(*(unsigned char**)(base + RVA_FLOOR + 0x0F)) == 0x173F;            // the control word it loads: round down
     int r[4]; __cpuid(r, 1); g_sse41 = (r[2] >> 19) & 1;
-    if (crc_ok) g_crc_orig = (crc_fn)detour(base + RVA_CRC, b57 ? 5 : 6, (void*)crc_fast);
     if (floor_ok) g_floor_orig = (floor_fn)detour(base + RVA_FLOOR, 5, (void*)floor_fast);
     par_273_nbr_install(base, g_ctl->dir);                               // SPH neighbour search on several threads (par_273_nbr.c)
     par_273_dyn_install(base, g_ctl->dir);                               // SPH density pass on several threads, same result (par_273_dyn.c)

@@ -435,6 +435,7 @@ int par_280_install(unsigned char* base, int which)
     if (g_batch_mode) logf_("par/280: deferred batch executor %s, collision stack reserve %u bytes",
                              g_batch_mode == 2 ? "caller-only" : "parallel", g_stack_reserve);
     retarget(base, RVA_STAGE_SITE, g_batch_mode ? (void*)batch_stage : (void*)thunk_stage);
+    if (which == 1) { extern void par_me_crc_install(unsigned char* core); par_me_crc_install(base); }   // Mirror's Edge: par_273.c
     if (which == 1) me_sleep_install(base);
     if (which == 1) me_cloth_probe_install(base);
     logf_("par/280: EXPERIMENTAL collision-stage hook installed in %s (stage core+0x%X, per packet core+0x%X)", c->name, RVA_STAGE, RVA_PKT);
