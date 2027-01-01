@@ -339,7 +339,8 @@ namespace UnhobbleX
         }
         public void Read()
         {
-            if(block==null)return;
+            // The reads before detach and after launcher exit can see a full ring of frames past the window.
+            if(block==null || (SegmentComplete && !Keep))return;
             ReadSteps();
             uint total=(uint)block.I(Off.FramesTotal);
             if(!haveLast || total<last){last=total;haveLast=true;if(frames.Count>0)run.Restarts++;return;}
@@ -1042,7 +1043,7 @@ namespace UnhobbleX
                             }
                             if(capture.Connected){capture.RecordRate(run,q.Rate);string budget=capture.LockBudget(FixedBudget,q.Choice.Scene.Game=="BL2");if(budget!=null && mode=="enhanced" && q.Choice.Scene.Game!="Cryo")run.Budget=budget;}
                             if(lateEnhanced && !enhancedRequested)enhancedRequested=capture.RequestEnhanced(lateEnhancedGame);
-                            if(!capture.SegmentComplete || capture.KeepTimeline || capture.Auto)capture.Read();
+                            capture.Read();
                         }catch(Exception ex){captureFailed=true;error="Frame capture stopped: "+ex.Message;}
                         if(recorder!=null){if(stopRequested || captureFailed)recorder.Stop();else recorder.Check();}
                         if(DateTime.UtcNow>=nextReport){nextReport=DateTime.UtcNow.AddSeconds(1);worker.ReportProgress(0,prefix+(captureFailed?error:!capture.Connected?"Waiting for the launched game's frame counter…":capture.SegmentComplete?"Window recorded · waiting for the game to close, then restoring settings…":capture.Count==0?"Connected · waiting for frames / warm-up…":"Recording · "+capture.Count.ToString("N0")+" frames · "+(DateTime.UtcNow-started).TotalSeconds.ToString("0")+" s since launch"+(recorder!=null && recorder.Segments.Count>0?" · video":"")));}

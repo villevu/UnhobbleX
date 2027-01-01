@@ -140,6 +140,7 @@ loader/ux_fluid_world.h
 loader/ux_scene_link.h
 loader/ux_trace_format.h
 scripts/Show-OffscreenForm.ps1
+scripts/benchmark_capture_test.cs
 scripts/build_shortcuts_test.bat
 scripts/mode_switch_test.cs
 scripts/shortcuts_test.c
