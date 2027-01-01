@@ -9,4 +9,10 @@ $compiler=Join-Path $env:windir 'Microsoft.NET/Framework/v4.0.30319/csc.exe'
 if($LASTEXITCODE -ne 0){throw 'Mode-switch test compilation failed.'}
 Push-Location -LiteralPath (Join-Path $root 'scripts')
 try { & $testExe; if($LASTEXITCODE -ne 0){throw 'Mode-switch checks failed.'} }finally{Pop-Location}
+$testExe=Join-Path $output 'benchmark_capture_test.exe'
+& $compiler /nologo /main:BenchmarkCaptureTest ("/out:"+$testExe) /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll `
+    (Join-Path $root 'scripts/benchmark_capture_test.cs') (Join-Path $root 'tools/UnhobbleX/*.cs')
+if($LASTEXITCODE -ne 0){throw 'Benchmark capture test compilation failed.'}
+& $testExe
+if($LASTEXITCODE -ne 0){throw 'Benchmark capture checks failed.'}
 Write-Output 'Public Windows checks passed; no game files were modified.'
