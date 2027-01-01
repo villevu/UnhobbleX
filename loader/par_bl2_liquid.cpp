@@ -608,7 +608,7 @@ void hand_back(Node& n) {
     if (requested() || !n.bridge.resting_count()) { n.handback_waits=0; return; }
     if(n.profile_nopi) return; // never hand particles back to an unconfirmed Mode 3 method
     // The core's fluid step often stays in flight across several of BL2's simulate/fetch calls, and particles added
-    // meanwhile corrupt its id map (see par_bl2_ownfluid.cpp core_fluid). Retry at every sync until it is between steps.
+    // meanwhile corrupt its id map (see par_bl2_ownfluid.cpp core_fluid, used by ux_fluid_host.inl). Retry at every sync until it is between steps.
     if (const int busy=bl2_simple_liquid::in_step(n.fluid)) {
         if (++n.handback_waits%120==1) logf_("par/bl2/liquid: Exact/Off: %u Mode 3 goo waiting for the native step to finish (%s, %u syncs)",
                                               n.bridge.resting_count(),busy<0?"state unreadable":"in flight",n.handback_waits);

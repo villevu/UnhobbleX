@@ -72,6 +72,12 @@ function Get-BL2SlagAdmissionProof([string[]]$Lines){
     $proof=@($fluids.Values | Where-Object {$_.samples -ge 3 -and $_.accepted -gt 2*$_.maximum -and $_.recycled -gt $_.maximum -and $_.last_window_births -gt 0})
     return [pscustomobject]@{passed=($proof.Count -gt 0);fluids=@($fluids.Values)}
 }
+# The built-in benchmark and the fullscreen scenes run with PhysX High; a windowed test scene keeps the player's own setting.
+# UNHOBBLEX_BL2_PHYSX_LEVEL=0, 1 or 2 (Low, Medium, High) sets the level for this run in any scene. It is for baseline runs: how fast
+# a scene is without the PhysX effects (docs/SHARED_EFFECTS_BASELINES.md). The settings file is restored afterwards either way.
+$physxForced=$env:UNHOBBLEX_BL2_PHYSX_LEVEL -match '^[012]$'
+$physxLevel=if($physxForced){$env:UNHOBBLEX_BL2_PHYSX_LEVEL}else{'2'}
+$physxName=@('Low','Medium','High')[[int]$physxLevel]
 if($BuiltInBenchmark){
     if($MapRoute -ne 'Benchmark'){throw 'The built-in benchmark requires the Benchmark map.'}
     if($Manual -or $RecordTrack -or $ReplayTrack -or $ModeSchedule -or $SingleWeapon -or $SlagSustained -or $SettledLiquid){
@@ -117,7 +123,7 @@ if($SlagSustained){
 $gameDir=[IO.Path]::GetFullPath($GameDirectory).TrimEnd('\')
 $exe=Join-Path $gameDir 'Borderlands2.exe'
 $benchmarkSeconds=85
-$displayArguments=@($(if($display.Windowed){'-windowed'}else{'-fullscreen'}),("-ResX="+$display.Width),("-ResY="+$display.Height),'-novsync','-nostartupmovies')
+$displayArguments=@($(if($display.Windowed){'-windowed'}else{'-fullscreen'}),("-ResX="+$display.Width),("-ResY="+$display.Height),'-nostartupmovies')
 $benchmarkArguments=@('Benchmark','-benchmark',"-seconds=$benchmarkSeconds",'-NoLauncher')+$displayArguments
 foreach($file in @($exe,(Join-Path $gameDir 'PhysXLoader.dll'),(Join-Path $gameDir ('..\..\WillowGame\CookedPCConsole\'+$MapRoute+'.upk')))){
     if(-not (Test-Path -LiteralPath $file -PathType Leaf)){throw "Required benchmark file missing: $file"}
@@ -178,7 +184,7 @@ if($HookMode -in @('all','enhanced') -and (Test-Path -LiteralPath (Join-Path $ga
 }
 if($DryRun){
     if($BuiltInBenchmark){
-        [pscustomobject]@{Map=$MapRoute;Scene='Built-in PhysX benchmark';Executable=$exe;Arguments=$benchmarkArguments -join ' ';Mode=$HookMode;Threads=$Threads;PhysXLevel=2;MaximumSeconds=$CloseAfterSeconds;SavePolicy='back up, verify and restore'}
+        [pscustomobject]@{Map=$MapRoute;Scene='Built-in PhysX benchmark';Executable=$exe;Arguments=$benchmarkArguments -join ' ';Mode=$HookMode;Threads=$Threads;PhysXLevel=[int]$physxLevel;MaximumSeconds=$CloseAfterSeconds;SavePolicy='back up, verify and restore'}
         return
     }
     [pscustomobject]@{Map=$MapRoute;Manual=[bool]$Manual;Scene='BL2 equipped effects test';Mode=$HookMode;Mode3Available=[bool]$SettledLiquid;Mode3Profile=$(if(-not $SettledLiquid){'legacy-sprites'}elseif($env:PXPAR_BL2_HYBRID -eq '0'){'settled-sph-sparks-32767'}elseif($env:PXPAR_BL2_SIMPLE_BIRTHS -eq '0' -or $env:PXPAR_BL2_HYBRID_MOTION -eq '0'){'settle-only-hybrid'}else{'simple-npi-sparks-32767'});Threads=$Threads;WarmupSeconds=$(if($Manual){0}else{5});MeasuredSeconds=$(if($Manual){0}else{6*$PhaseSeconds});MaximumSeconds=$CloseAfterSeconds;Weapons='slag, corrosive, fire, shock, Flakker, Nukem';Grenades='Quasar (equipped first), Pandemic, Fire Bee, Storm Front, Bonus Package';SavePolicy='back up, block writes, verify and restore';Runtime='UnhobbleX loader; nothing downloaded';Demo=$(if($ReplayTrack){'replay '+$ReplayTrack+$(if($Capture){' with capture'}else{''})}elseif($RecordTrack){'record (configured shortcut) to '+$RecordTrack}else{$null})}
@@ -249,10 +255,11 @@ try{
     if($BuiltInBenchmark -and -not [IO.File]::Exists($willowEngine)){
         throw 'Start Borderlands 2 once to create WillowEngine.ini before running the built-in benchmark.'
     }
-    if($BuiltInBenchmark -or (-not $display.Windowed -and (Test-Path -LiteralPath $willowEngine))){
-        $settings=if($display.Windowed){[ordered]@{'SystemSettings'=[ordered]@{PhysXLevel='2'}}}else{Get-UnhobbleXMaxGraphics 'BL2'}
+    if($BuiltInBenchmark -or (($physxForced -or -not $display.Windowed) -and (Test-Path -LiteralPath $willowEngine))){
+        $settings=if($display.Windowed){[ordered]@{'SystemSettings'=[ordered]@{PhysXLevel=$physxLevel}}}else{Get-UnhobbleXMaxGraphics 'BL2'}
+        $settings['SystemSettings']['PhysXLevel']=$physxLevel
         Set-UnhobbleXIniFile $willowEngine $settings
-        if(!$display.Windowed){Write-Output 'Fullscreen: highest graphics settings for this run (Ultra detail, FXAA, 16x anisotropic filtering, PhysX High); yours are restored afterwards.'}
+        if(!$display.Windowed){Write-Output "Fullscreen: highest graphics settings for this run (Ultra detail, FXAA, 16x anisotropic filtering, PhysX $physxName); yours are restored afterwards."}
     }
     $loaderPath=Join-Path $gameDir 'PhysXLoader.dll'
     if((Get-BL2Sha256 $loaderPath) -ne (Get-BL2Sha256 $previewLoader)){
@@ -293,7 +300,7 @@ try{
     }
     foreach($key in $changes.Keys){$environment[$key]=[Environment]::GetEnvironmentVariable($key,'Process');[Environment]::SetEnvironmentVariable($key,$changes[$key],'Process')}
     try{
-        if($BuiltInBenchmark){Write-Output "Starting the built-in Bloodshot Stronghold flythrough ($HookMode, PhysX High)."}
+        if($BuiltInBenchmark){Write-Output "Starting the built-in Bloodshot Stronghold flythrough ($HookMode, PhysX $physxName)."}
         elseif($ReplayTrack){Write-Output ('Replaying the {0:N1} s demo take in {1} ({2}); keep your hands off the mouse and keyboard until the game closes.' -f [double]$take.duration,$MapRoute,$HookMode)}
         elseif($RecordTrack){Write-Output "Recording demo takes in $MapRoute ($(if($CloseAfterSeconds){"up to $CloseAfterSeconds seconds"}else{'auto-close off'})): move into position, press your configured recording shortcut to start a take and the same shortcut again to stop it. The last take is saved to $RecordTrack."}
         elseif($Manual){Write-Output "Starting equipped manual effects test in $MapRoute; $(if($CloseAfterSeconds){"$CloseAfterSeconds seconds"}else{'auto-close off; close the game when finished'}). Swap guns/grenades in inventory; ammo is replenished."}

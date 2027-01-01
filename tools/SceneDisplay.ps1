@@ -16,8 +16,17 @@ function Test-UnhobbleXSceneGameRunning([string]$Name) {
     }
     return $active
 }
+# The GUID of virtual desktop n (1 = the first in Task View): Explorer keeps their IDs in order, 16 bytes each, in VirtualDesktopIDs.
+function Get-UnhobbleXVirtualDesktopId([int]$Number) {
+    $ids=(Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops' -ErrorAction SilentlyContinue).VirtualDesktopIDs
+    $count=if($ids){[int]($ids.Length/16)}else{0}
+    if($Number -lt 1 -or $Number -gt $count){throw "Virtual desktop $Number does not exist: this PC has $(if($count){$count}else{'only one (or none listed)'}). Add one in Task View (Win+Tab)."}
+    $bytes=New-Object byte[] 16; [Array]::Copy($ids,($Number-1)*16,$bytes,0,16)
+    return ([Guid]::new($bytes)).ToString('B')
+}
 function Get-UnhobbleXSceneDisplay {
-    param([ValidateSet('window1080','window720','fullscreen')][string]$Mode='window1080', [int]$Width=0, [int]$Height=0, [switch]$BackgroundLaunch)
+    param([ValidateSet('window1080','window720','fullscreen')][string]$Mode='window1080', [int]$Width=0, [int]$Height=0, [switch]$BackgroundLaunch,
+          [ValidateRange(0,32)][int]$VirtualDesktop=0)   # 1..n: open the game on that virtual desktop (Task View's order); 0: the current one
     $windowed=$Mode -ne 'fullscreen'
     if($Mode -eq 'fullscreen') {
         if(-not ('UnhobbleXDisplayDpi' -as [type])) {
@@ -31,7 +40,12 @@ function Get-UnhobbleXSceneDisplay {
         if($Width -le 0){$Width=if($Mode -eq 'window720'){1280}else{1920}}
         if($Height -le 0){$Height=if($Mode -eq 'window720'){720}else{1080}}
     }
-    [pscustomobject]@{Mode=$Mode;Width=$Width;Height=$Height;Windowed=$windowed;FreeMouse=$windowed;BackgroundLaunch=($windowed -and [bool]$BackgroundLaunch);Label=("{0}x{1} {2}" -f $Width,$Height,$(if($windowed){'windowed, free mouse'}else{'fullscreen'}))}
+    $desktopId=$null
+    if($VirtualDesktop -gt 0) {
+        if(!$windowed){throw 'A virtual desktop can be chosen only for a windowed scene.'}
+        $desktopId=Get-UnhobbleXVirtualDesktopId $VirtualDesktop
+    }
+    [pscustomobject]@{Mode=$Mode;Width=$Width;Height=$Height;Windowed=$windowed;FreeMouse=$windowed;BackgroundLaunch=($windowed -and ([bool]$BackgroundLaunch -or [bool]$desktopId));VirtualDesktop=$VirtualDesktop;VirtualDesktopId=$desktopId;Label=("{0}x{1} {2}" -f $Width,$Height,$(if($windowed){'windowed, free mouse'}else{'fullscreen'}))+$(if($desktopId){", on virtual desktop $VirtualDesktop"}else{''})}
 }
 # Fullscreen scenes run at each game's highest graphics settings, anti-aliasing included, so their numbers are comparable and the effects show at their best.
 # Each scene script backs up the player's settings files before it changes them and restores them afterwards.  The values are the top choices of the
@@ -57,6 +71,11 @@ function Get-UnhobbleXMaxGraphics([string]$Game) {
             foreach($key in @('MotionBlur','DirectionalLightmaps','PhysXEnhanced')){$system[$key]='True'}
             $system['DetailMode']='2'; $system['MaxAnisotropy']='16'; $system['MaxMultisamples']='8'
             return [ordered]@{'SystemSettings'=$system}
+        }
+        'Alice' {                                                    # AliceEngine.ini; anti-aliasing (MaxMultisamples) stays as the player set it
+            foreach($key in @('MotionBlur','AmbientOcclusion','FogVolumes','DirectionalLightmaps','FilteredDistortion','UseHighQualityBloom')){$system[$key]='True'}
+            $system['DetailMode']='2'; $system['MaxAnisotropy']='16'
+            return [ordered]@{'SystemSettings'=$system;'Engine.Engine'=[ordered]@{PhysXLevel='2'}}
         }
         'Cryo' { return [ordered]@{'@r.diffusemap'='0';'@r.normalmap'='0';'@r.specularmap'='0';'@r.realshadows'='1';'@r.motionblur'='1';'@r.cameramotionblur'='1';'@r.caustic'='1';'@r.anisotropic'='16'} }
     }
@@ -158,6 +177,51 @@ public static class UnhobbleXMafia2Profile {
     static readonly string[] Names = { "GlobalSettings", "MSAA", "AnisotropicFiltering", "ShadowQuality", "AmbientOcclusion", "GeometryDetail", "ApexPhysx" };
     static readonly int[] Highest = { 4, 1, 16, 2, 1, 2, 2 };
     static readonly int[] Ceiling = { 4, 4, 16, 2, 1, 2, 2 };
+    // The verified Public Demo expects "Default" where Classic writes a
+    // 17-digit profile name. Adapt only a backed-up profile for this run.
+    public static bool PrepareDemo(string profile, string gameParams) {
+        byte[] data = File.ReadAllBytes(profile);
+        if (data.Length < 100 || Encoding.ASCII.GetString(data,0,4)!="PRFL" ||
+            BitConverter.ToInt32(data,4)!=0x16 || Encoding.ASCII.GetString(data,72,4)!="EOHD" ||
+            BitConverter.ToInt32(data,76)!=-1 || !Signed(data)) return false;
+        string name = Encoding.ASCII.GetString(data,16,32).TrimEnd('\0');
+        if (name.Length!=17 || name.Trim("0123456789".ToCharArray()).Length!=0) return false;
+        Bits schema = new Bits(File.ReadAllBytes(gameParams),0);
+        Node root = Schema(schema,"");
+        if (root == null || root.Path != "gameparams" || schema.Pos + 8 < 8L*schema.Data.Length) return false;
+        Dictionary<string,Value> fields = new Dictionary<string,Value>();
+        Values(new Bits(data,640),root,fields);
+        Value field;
+        if (!fields.TryGetValue("gameparams.ProfileName",out field) || field.Pos!=671 || field.Text!=name) return false;
+
+        // Both names are null terminated. The packed name starts one bit
+        // before a byte boundary, so preserve the adjacent bits on both ends.
+        const string target = "Default";
+        int removed = name.Length-target.Length;
+        byte[] copy = new byte[data.Length-removed];
+        Array.Copy(data,copy,copy.Length);
+        // Header identifier written by the demo for its Default profile.
+        BitConverter.GetBytes(0x9CB5C00Fu).CopyTo(copy,12);
+        Array.Clear(copy,16,32);
+        Encoding.ASCII.GetBytes(target).CopyTo(copy,16);
+        Bits packed = new Bits(copy,0);
+        for(int i=0;i<target.Length;i++) packed.Write(field.Pos+8*i,8,target[i]);
+        long end = field.Pos+8*target.Length;
+        Bits rest = new Bits(data,end+8*removed);
+        for(long pos=end;pos<8L*(copy.Length-8);pos++) packed.Write(pos,1,rest.Read(1));
+        BitConverter.GetBytes(Hash(copy)).CopyTo(copy,copy.Length-8);
+        BitConverter.GetBytes(4).CopyTo(copy,copy.Length-4);
+        Dictionary<string,Value> check = new Dictionary<string,Value>();
+        Values(new Bits(copy,640),root,check);
+        foreach (var pair in fields) {
+            Value after = check[pair.Key];
+            if (after.Number != pair.Value.Number ||
+                after.Text != (pair.Key == "gameparams.ProfileName" ? target : pair.Value.Text)) return false;
+        }
+        File.WriteAllBytes(profile,copy);
+        return true;
+    }
+
     // Returns "Name old->new, ..." and writes the file only when something changes.  Anything unexpected throws before writing.
     public static string SetHighest(string profile, string gameParams) {
         byte[] schemaBytes = File.ReadAllBytes(gameParams);
@@ -208,7 +272,7 @@ function Get-UnhobbleXDisplayHash([string]$Path) {
     try{return [BitConverter]::ToString($sha.ComputeHash($stream))}finally{$stream.Dispose();$sha.Dispose()}
 }
 # The files a scene run changes beside the game's loader, and puts back afterwards.
-$UnhobbleXDisplayRunFiles=@('PhysXLoader.dll','par_window.txt','par_bgactive.txt','par_freemouse.txt','par_frontlaunch.txt')
+$UnhobbleXDisplayRunFiles=@('PhysXLoader.dll','par_window.txt','par_bgactive.txt','par_freemouse.txt','par_frontlaunch.txt','par_desktop.txt')
 # Marks the run for the panel: a game it finds this file beside is a test scene or benchmark, so the panel does not save that game's mode and threads
 # as the player's startup default (MainForm.sceneSession). Never backed up: restoring always deletes it, so one left by a crashed run goes with the next.
 $UnhobbleXSceneRunMarker='unhobblex_scene_run.txt'
@@ -246,6 +310,9 @@ function Start-UnhobbleXDisplayRun([string]$GameDirectory,[string]$Loader,$Displ
             if($Display.Windowed -and ($name -ne 'par_frontlaunch.txt' -or !$Display.BackgroundLaunch)){[IO.File]::WriteAllText($path,$(if($name -eq 'par_window.txt'){'20 20'}else{''}))}
             elseif([IO.File]::Exists($path)){[IO.File]::Delete($path)}
         }
+        $desktopFile=Join-Path $GameDirectory 'par_desktop.txt'     # the loader moves the game window there (loader/par_bg.c)
+        if($Display.PSObject.Properties['VirtualDesktopId'] -and $Display.VirtualDesktopId){[IO.File]::WriteAllText($desktopFile,$Display.VirtualDesktopId)}
+        elseif([IO.File]::Exists($desktopFile)){[IO.File]::Delete($desktopFile)}
     } catch {
         $preparationError=$_
         try {Restore-UnhobbleXDisplayRun $state}
@@ -256,7 +323,7 @@ function Start-UnhobbleXDisplayRun([string]$GameDirectory,[string]$Loader,$Displ
 }
 function Restore-UnhobbleXDisplayRun($State) {
     foreach($entry in $State.files) {
-        if($entry.name -notin @('PhysXLoader.dll','par_window.txt','par_bgactive.txt','par_freemouse.txt','par_frontlaunch.txt')){throw 'Invalid display backup entry.'}
+        if($entry.name -notin @('PhysXLoader.dll','par_window.txt','par_bgactive.txt','par_freemouse.txt','par_frontlaunch.txt','par_desktop.txt')){throw 'Invalid display backup entry.'}
         $path=Join-Path $State.game $entry.name
         $backup=[IO.Path]::GetFullPath($entry.backup)
         if(!$backup.StartsWith([IO.Path]::GetFullPath($State.run).TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Display backup is outside its run directory.'}

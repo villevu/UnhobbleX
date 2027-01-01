@@ -6,7 +6,8 @@
 //   * NxGetCookingLib: load PhysXCooking.dll, call its NxGetCookingInterface
 //   * NxGet{Physics,Foundation}SDK / Allocator / UtilLib, NxReleasePhysicsSDK: thin wrappers around the core's Np* exports
 // Where the core comes from:
-//   1. a PhysXCore.dll / PhysXCooking.dll next to this DLL (our own / patched build), else
+//   1. a PhysXCore.dll / PhysXCooking.dll next to this DLL (our own / patched build), else in the game exe's folder when this DLL sits elsewhere
+//      (Alice: Madness Returns loads its loader from Binaries\Win32\PhysXLocal\, its core and cooking lie in Binaries\Win32\), else
 //   2. the installed runtime, exactly as NVIDIA's loader finds it: HKLM (32-bit view)
 //      "Software\NVIDIA Corporation\PhysX\Runtimes" or "Software\Ageia Technologies" -> value "PhysXCore Path",
 //      then "\v<major>.<minor>.<bugfix>\PhysXCore.dll".
@@ -23,12 +24,22 @@
 static char g_dir[MAX_PATH];
 static CRITICAL_SECTION g_cs;
 static HANDLE g_log = INVALID_HANDLE_VALUE;
+static volatile LONG g_exiting;            // DLL_PROCESS_DETACH of an ending process has begun: every other thread has been terminated
+
+// Process exit (ExitProcess, a return from main) terminates every other thread first, wherever it is, and only then sends DLL_PROCESS_DETACH.
+// A thread ended inside logf_ (the poll thread writes the periodic Mafia report, workers write one-off lines) leaves g_cs owned for good, and
+// on Vista and later EnterCriticalSection on a section owned by such a thread does not wait: it ends the process on the spot, with the exit
+// code unchanged. The whole exit report was lost that way, silently, in about 1 % of the Mafia fixture runs. So once the process is ending,
+// logf_ only tries the lock: it is free or held by a thread that no longer runs, and a synchronous WriteFile writes its line in one piece either
+// way. Anything else run at exit must not wait for another thread either (par_log_exiting).
+int par_log_exiting(void) { return g_exiting != 0; }
 
 void logf_(const char* fmt, ...)
 {
-    char buf[1024]; DWORD n, w;
+    char buf[1024]; DWORD n, w; BOOL locked = TRUE;
     if (g_log == INVALID_HANDLE_VALUE) return;
-    EnterCriticalSection(&g_cs);
+    if (g_exiting) locked = TryEnterCriticalSection(&g_cs);
+    else EnterCriticalSection(&g_cs);
     SYSTEMTIME st; GetLocalTime(&st);
     n = (DWORD)sprintf(buf, "%02d:%02d:%02d.%03d [t%lu] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, GetCurrentThreadId());
     va_list ap; va_start(ap, fmt);
@@ -37,7 +48,7 @@ void logf_(const char* fmt, ...)
     n += (r < 0) ? (DWORD)(sizeof(buf) - n - 2) : (DWORD)r;   // too long: keep the part that fits
     buf[n++] = '\n';
     WriteFile(g_log, buf, n, &w, NULL);       // no FlushFileBuffers: the OS cache survives a crash, and a flush can stall the (physics) thread for tens of ms
-    LeaveCriticalSection(&g_cs);
+    if (locked) LeaveCriticalSection(&g_cs);
 }
 
 static const char* modname(void* addr, char* out, size_t cap, unsigned* off)
@@ -137,8 +148,10 @@ static HMODULE load_with_common(const char* base, const char* path)
     return m;
 }
 
-// Load <name> from beside this DLL, else from the pinned runtime, else from the installed runtime's \v<maj>.<min>.<fix>\ directory.
-// `local` = the file name to look for beside this DLL (NULL: installed runtime only).
+// Load <name> from beside this DLL, else from the game exe's folder, else from the pinned runtime, else from the installed runtime's \v<maj>.<min>.<fix>\ directory.
+// `local` = the file name to look for beside this DLL and in the exe's folder (NULL: installed runtime only).
+// The exe's folder only counts when it is not this DLL's: Alice: Madness Returns loads Binaries\Win32\PhysXLocal\PhysXLoader.dll, and NVIDIA's loader there takes
+// the game's PhysXCooking.dll from Binaries\Win32 (checked 2026-12-15, docs/ALICE_MADNESS_RETURNS_AUDIT.md).  Every other game keeps its loader beside its exe.
 // The pinned runtime is UnhobbleX_PhysX\v<maj>.<min>.<fix>\ next to this DLL: the panel unpacks it from the PhysX installer that came with the game,
 // so the game gets the core its developers shipped whatever PhysX System Software is installed. That folder also holds the core's cudart DLL,
 // found through LOAD_WITH_ALTERED_SEARCH_PATH.
@@ -163,6 +176,18 @@ static HMODULE load_runtime(const char* name, unsigned ver, int quiet)
     }
     return NULL;
 }
+static const char* other_exe_dir(void)           // the game exe's folder (with a trailing backslash), or "" when it is this DLL's
+{
+    static char dir[MAX_PATH]; static int done;
+    if (!done) {
+        done = 1;
+        DWORD n = GetModuleFileNameA(NULL, dir, sizeof(dir));
+        char* s = n && n < sizeof(dir) ? strrchr(dir, '\\') : NULL;
+        if (s) s[1] = 0; else dir[0] = 0;
+        if (!_stricmp(dir, g_dir)) dir[0] = 0;
+    }
+    return dir;
+}
 static HMODULE load_module_as(const char* local, const char* name, unsigned ver)
 {
     char path[MAX_PATH * 2];
@@ -176,6 +201,14 @@ static HMODULE load_module_as(const char* local, const char* name, unsigned ver)
         HMODULE m = LoadLibraryA(path);
         logf_("load %s (local) -> %p (err %lu)", path, (void*)m, GetLastError());
         if (m) return m;
+    }
+    if (local && other_exe_dir()[0]) {
+        snprintf(path, sizeof(path), "%s%s", other_exe_dir(), local);
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+            HMODULE m = LoadLibraryA(path);
+            logf_("load %s (the game exe's folder) -> %p (err %lu)", path, (void*)m, GetLastError());
+            if (m) return m;
+        }
     }
     snprintf(path, sizeof(path), "%sUnhobbleX_PhysX\\v%u.%u.%u\\%s", g_dir, ver >> 24, (ver >> 16) & 0xff, (ver >> 8) & 0xff, name);
     if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
@@ -199,6 +232,8 @@ static HMODULE load_cooking(unsigned ver)
 }
 
 void* par_sdk(void) { return g_sdk; }                      // for the optional profiler logging (par_prof.c)
+static unsigned g_sdk_ver;
+unsigned par_sdk_version(void) { return g_sdk_ver; }      // the interface version the game asked for (par_census.cpp)
 void par_install(HMODULE core, const char* dir);
 void par_report(void);
 void par_bg_start(const char* dir);
@@ -421,7 +456,7 @@ __declspec(dllexport) void* __cdecl NxCreatePhysicsSDK(unsigned ver, void* alloc
     } else logf_("  PhysX processor request: %s (the NVIDIA setting decides)", request == PC_PROC_REQ_GPU ? "gpu" : "auto");
     unsigned e = 0;
     void* sdk = f(ver, alloc, stream, desc, &e);
-    g_sdk = sdk;
+    g_sdk = sdk; g_sdk_ver = ver;
     if (err) *err = e;
     logf_("  -> sdk=%p errorCode=%u", sdk, e);
     if (sdk) publish_processor(sdk, request);
@@ -499,6 +534,11 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID res)
         par_bl2_ue3_start(g_dir);   // BL2 only, PXPAR_BL2_UE3=1: native engine access and hooks, with a self-test (par_bl2_ue3.c)
         par_metro_take_start(g_dir); // Last Light only, par_metro_take.txt: scripted firing for a benchmark take (par_metro_take.c)
     } else if (reason == DLL_PROCESS_DETACH) {
+        if (res) {                                                   // the process is ending (FreeLibrary passes NULL: the other threads still run, and are waited for)
+            DWORD owner = (DWORD)(ULONG_PTR)g_cs.OwningThread;        // a thread that was writing a line when it was terminated
+            InterlockedExchange(&g_exiting, 1);
+            if (owner && owner != GetCurrentThreadId()) logf_("physx_loader: thread %lu was ended by the process exit while writing to this log; the exit report is written without its lock", owner);
+        }
         par_report();
         logf_("physx_loader detach (process ending)");
     }

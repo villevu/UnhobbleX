@@ -36,6 +36,9 @@ bool actionModeActive;
 DWORD lastLog;
 MeActionPolicy policy;
 unsigned jumps, doors, punches, spawned, errors, ticks;
+// Test switch PXPAR_ME_BURST_TEST=<ms> (250-10000; never set by the panel): in Pro Max a punch burst every that many ms, 110 units ahead of Faith,
+// turned 72 degrees each time, so check-mode runs and benchmarks get Pro Max glass without player input.
+unsigned burstTestPeriod, burstTestCount; DWORD burstTestLast;
 unsigned glassComponents, concreteComponents, sparkComponents;
 float playerDelta;
 
@@ -197,6 +200,7 @@ void tick(Obj controller) {
     if(pawn!=lastPawn || world!=lastWorld) {
         meEnhancedGlassReset();
         punchPattern.reset();
+        sweepReset();
         meBudgetEnd();
         carpetEnd("pawn/world changed");
         lastPawn=pawn; lastWorld=world; previousPhysics=previousState=-1; glass=concrete=sparks=spawnFunction=0;
@@ -232,6 +236,7 @@ void tick(Obj controller) {
     bool active=live(pool) && live(glass) && live(spawnFunction);
     ctl->effects_active_caps=PC_EFFECT_CAP_CPU_PHYSX|(active?PC_EFFECT_CAP_ACTIONS:0);
     if(live(glass) && live(spawnFunction)) ctl->effects_status=active?2:1;
+    sweepTick(pool,active);
     bool flying=carpetTick(controller,pawn,world,now,playerDelta);
     meEnhancedGlassTick(pawn);
     DWORD foregroundPid=0; GetWindowThreadProcessId(GetForegroundWindow(),&foregroundPid);
@@ -251,6 +256,17 @@ void tick(Obj controller) {
         else if(door) {double angle=rot.yaw*(6.283185307179586/65536.0); pos.x+=(float)cos(angle)*100; pos.y+=(float)sin(angle)*100;}
         else pos.z-=45;
         burst(pool,pos,rot,punch?"punch":jump?"jump":"door",punch);
+    }
+    if(burstTestPeriod && active && now-burstTestLast>=burstTestPeriod) {
+        Vec at=read<Vec>(pawn,locationOffset);
+        if(_finite(at.x) && _finite(at.y) && _finite(at.z)) {
+            burstTestLast=now; ++burstTestCount; ++punches;
+            Rot rot=rotationOffset>=0?read<Rot>(pawn,rotationOffset):Rot{0,0,0};
+            rot.yaw+=int(burstTestCount%5)*13107; rot.pitch=0;
+            double yaw=rot.yaw*(6.283185307179586/65536.0);
+            at.x+=(float)cos(yaw)*110; at.y+=(float)sin(yaw)*110; at.z+=35;
+            burst(pool,at,rot,"test",true);
+        }
     }
     if(now-lastLog>10000) {lastLog=now; logf_("par/me: tick=%u active=%d physics=%d vz=%.1f glass=%p",ticks,active,physics,vel.z,glass);}
 }
@@ -274,6 +290,41 @@ void emergencyCarpetEnd() {
         carpetFlying=false;
     }
 }
+// The action bridge is optional. Only inspect the live transient engine on PlayerTick.
+ParSmoothing smoothing={};
+bool smoothingFailed;
+void updateSmoothing() {
+    static Obj engine;
+    static int offset;
+    static unsigned mask;
+    if(smoothingFailed || (!smoothing.field && !par_rate_request(ctl))) return;
+    __try {
+        if(!engine) {
+            smoothingFailed=true;
+            if(names.empty() && !bootstrap()) return;
+            if(propOffset<0) return;
+            Obj cls=findClass("GameEngine");
+            Obj prop=field(cls,"bSmoothFrameRate","BoolProperty");
+            if(!prop) return;
+            offset=read<int>(prop,propOffset);
+            mask=read<unsigned>(prop,0x84); // validated Mirror's Edge BoolProperty layout (me_carpet_impl.h)
+            if(offset<0x3c || offset>=0x8000 || (offset&3) || !mask || (mask&(mask-1))) return;
+            Array a=objects();
+            for(int i=0;i<a.count;++i) {
+                Obj p=a.data[i];
+                if(p && !strcmp(name(read<Obj>(p,0x28)),"Transient") && isA(p,"GameEngine")) {
+                    if(engine) return;
+                    engine=p;
+                }
+            }
+            if(!engine) return;
+            smoothingFailed=false;
+            logf_("par/me: found live GameEngine.bSmoothFrameRate");
+        }
+        if(live(engine)) par_smoothing_set(ctl,&smoothing,(unsigned*)(engine+offset),mask);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { smoothingFailed=true; }
+    if(smoothingFailed) ctl->rate_engine=2;
+}
 void safeTick(Obj self) {
     __try { tick(self); }
     __except(EXCEPTION_EXECUTE_HANDLER) {emergencyCarpetEnd(); failed=true; ctl->effects_status=3; ctl->effects_mode=0; ctl->effects_promax=0; logf_("par/me: action bridge disabled after exception %08x",GetExceptionCode());}
@@ -282,14 +333,19 @@ void __fastcall hook(void* self,void*,void* fn,void* parms,void* result) {
     __try {if(!failed && actionModeActive && actionModeRequested() && carpetJump((Obj)self,(Obj)fn)) return;}
     __except(EXCEPTION_EXECUTE_HANDLER) {emergencyCarpetEnd();}
     original(self,fn,parms,result);
-    if(busy || failed || (!actionModeActive && !actionModeRequested())) return;
+    bool actions=!failed && (actionModeActive || actionModeRequested());
+    if(busy || (!actions && !smoothing.field && !par_rate_request(ctl))) return;
     // PlayerTick's interned name can be resolved without scanning the object table.
     __try {
         Array n=read<Array>(image,0x1C4E7D8); unsigned idx=read<unsigned>((Obj)fn,0x2C);
         if(idx>=(unsigned)n.count || !n.data || !n.data[idx] || wcscmp((wchar_t*)(n.data[idx]+0x10),L"PlayerTick")) return;
         if(thread && thread!=GetCurrentThreadId()) return;
         thread=GetCurrentThreadId(); playerDelta=parms?*(float*)parms:0;
-        busy=true; safeTick((Obj)self); busy=false;
+        busy=true;
+        updateSmoothing();
+        if(smoothingFailed) ctl->rate_engine=2;
+        if(actions) safeTick((Obj)self);
+        busy=false;
     } __except(EXCEPTION_EXECUTE_HANDLER) {busy=false; emergencyCarpetEnd(); failed=true; ctl->effects_status=3; logf_("par/me: event validation failed; effects disabled");}
 }
 unsigned fileCRC(const char* p) {
@@ -322,6 +378,10 @@ extern "C" void par_me_install(void) {
     target[0]=0xE9; *(int*)(target+1)=int((Obj)hook-(target+5));
     DWORD ignored; VirtualProtect(target,5,old,&ignored); FlushInstructionCache(GetCurrentProcess(),target,5);
     if(GetEnvironmentVariableA("PXPAR_ME_BURSTS",env,sizeof env)) {copies=atoi(env); if(copies<1) copies=1; if(copies>12) copies=12;}
+    if(GetEnvironmentVariableA("PXPAR_ME_SWEEP_STAGGER",env,sizeof env) && atoi(env)==0) {sweepStagger=false; logf_("par/me: sweep groups all in one frame (PXPAR_ME_SWEEP_STAGGER=0)");}
+    if(GetEnvironmentVariableA("PXPAR_ME_BURST_TEST",env,sizeof env)) {
+        int ms=atoi(env); if(ms>=250 && ms<=10000) {burstTestPeriod=(unsigned)ms; logf_("par/me: test bursts every %u ms in Pro Max (PXPAR_ME_BURST_TEST)",burstTestPeriod);}
+    }
     ctl->effects_backend=PC_EFFECT_BACKEND_CPU; ctl->effects_caps=PC_EFFECT_CAP_CPU_PHYSX|PC_EFFECT_CAP_ACTIONS;
     ctl->effects_active_caps=PC_EFFECT_CAP_CPU_PHYSX; ctl->effects_mode=0;
     if(GetEnvironmentVariableA("PXPAR_ME_START_MODE",env,sizeof env)) {

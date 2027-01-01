@@ -22,7 +22,7 @@
     [switch]$NoGeometryCache,
     [switch]$VerifyGeometryCache,
     [switch]$OriginalSleepBookkeeping,
-    [ValidateScript({$_ -eq 0 -or ($_ -ge 30 -and $_ -le 240)})][int]$FpsLimit=240,
+    [ValidateScript({$_ -eq 0 -or ($_ -ge 30 -and $_ -le 240)})][int]$FpsLimit=0,
     [switch]$DryRun,
     [string]$RestoreOnly
 )
@@ -171,7 +171,7 @@ if($CallTrace -and !$DryRun){
     Add-Type -Path $captureSource -ReferencedAssemblies System.dll,System.Core.dll,System.Web.Extensions.dll
 }
 $scene=if($Street){'Distillery street with Thompson 1928'}elseif($Yard){'Front yard of the starting house with Thompson 1928'}elseif($Menu){'Manual menu launch'}else{'Built-in PhysX benchmark'}
-if($DryRun){Write-Output "Geometry-query cache: $geometryCache (1 = normal, 2 = native verification); faster sleep bookkeeping: $sleepLookup.";Write-Output "Update-rate experiments: collision=$useCollisionExperiment, quiet cloth=$useClothExperiment (both off by default).";Write-Output "Validated $edition and 2010 core. $Seconds-second protected preview; $StartMode start; rendering cap $FpsLimit FPS (0 = uncapped), adaptive cloth target 60 FPS; original saves/settings restored after exit. Scene: $scene. $(if($display.Windowed){'Uses current APEX PhysX settings; Medium/High exercises cloth and debris.'}else{'Fullscreen: highest graphics settings, APEX PhysX High included (written to the profile, restored afterwards).'}) F5/F6 change modes. Settling-based deep sleep by default; -ForceDeepSleep2s enables the old debug cutoff; emission and lifetimes remain native.";if($ReplayTrack){Write-Output "Distillery street take: $durationMs ms, $($take.bursts.Count) bursts."};return}
+if($DryRun){Write-Output "Geometry-query cache: $geometryCache (1 = normal, 2 = native verification); faster sleep bookkeeping: $sleepLookup.";Write-Output "Update-rate experiments: collision=$useCollisionExperiment, quiet cloth=$useClothExperiment (both off by default).";Write-Output "Validated $edition and 2010 core. $Seconds-second protected preview; $StartMode start; rendering cap $FpsLimit FPS (0 = follow loader policy), adaptive cloth target 60 FPS; original saves/settings restored after exit. Scene: $scene. $(if($display.Windowed){'Uses current APEX PhysX settings; Medium/High exercises cloth and debris.'}else{'Fullscreen: highest graphics settings, APEX PhysX High included (written to the profile, restored afterwards).'}) F5/F6 change modes. Settling-based deep sleep by default; -ForceDeepSleep2s enables the old debug cutoff; emission and lifetimes remain native.";if($ReplayTrack){Write-Output "Distillery street take: $durationMs ms, $($take.bursts.Count) bursts."};return}
 $run=Join-Path $(if(Test-Path -LiteralPath (Join-Path $UxRoot 'minisim')){Join-Path $UxRoot 'minisim\results'}else{Join-Path $(if($env:UNHOBBLEX_DATA){$env:UNHOBBLEX_DATA}else{Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'UnhobbleX'}) 'results'}) ((Get-Date -Format 'yyyyMMdd-HHmmss')+$(if($Street){'-mafia2-demo-street'}elseif($Yard){'-mafia2-demo-yard'}elseif($Demo){'-mafia2-demo-benchmark'}else{'-mafia2-mode3'}))
 New-Item -ItemType Directory -Path (Join-Path $run 'backups') -Force | Out-Null
 $paths=@();foreach($name in $managed){$paths+=Join-Path $game $name}
@@ -193,7 +193,21 @@ try {
     $video[0]='20';$video[1]='20';$video[2]=[string]$display.Width;$video[3]=[string]$display.Height;$video[4]=[string][int](!$display.Windowed)
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($videoConfig))
     [IO.File]::WriteAllText($videoConfig,($video -join ' '))
-    if(-not $display.Windowed){$gameParams=@((Join-Path $game 'edit\tables\gameparams.bin'),(Join-Path (Split-Path $game -Parent) 'edit\tables\gameparams.bin')) | Where-Object {Test-Path -LiteralPath $_} | Select-Object -First 1
+    $maxGraphics=-not $display.Windowed -or $env:PXPAR_MAFIA_MAX_GRAPHICS -eq '1'   # the variable: a windowed measurement with APEX PhysX High, whatever the profile says
+    if($maxGraphics -or ($Demo -and !$Menu)){
+        $gameParams=@((Join-Path $game 'edit\tables\gameparams.bin'),(Join-Path (Split-Path $game -Parent) 'edit\tables\gameparams.bin')) | Where-Object {Test-Path -LiteralPath $_} | Select-Object -First 1
+        if($Demo -and !$Menu -and $gameParams){
+            # Classic and the demo share this folder. Only adapt a single backed-up profile.
+            $profiles=@($entries | Where-Object { $_.existed -and $_.path -like '*\Saves\*\profile.dat' })
+            if($profiles.Count -eq 1){
+                if(-not ('UnhobbleXMafia2Profile' -as [type])){Add-Type -TypeDefinition $UnhobbleXMafia2ProfileSource}
+                if([UnhobbleXMafia2Profile]::PrepareDemo($profiles[0].path,$gameParams)){
+                    Write-Output 'Using a temporary demo profile with your Classic settings. The original will be restored on exit.'
+                }
+            }
+        }
+    }
+    if($maxGraphics){
         if(-not $gameParams){throw 'Mafia II edit\tables\gameparams.bin was not found; the protected files will be restored.'}
         foreach($line in Set-UnhobbleXMafia2MaxGraphics (Join-Path $personal 'Saves') $gameParams){Write-Output "Highest graphics settings (profile $line); yours are restored afterwards."}}
     foreach($name in @('PXPAR','PXPAR_MAFIA_START_MODE','PXPAR_MAFIA_BENCHMARK','PXPAR_MAFIA_DEMO_STREET','PXPAR_MAFIA_DEMO_YARD','PXPAR_MAFIA_STREET_REPLAY','PXPAR_MAFIA_LIVE_AIM','PXPAR_PROF','PXPAR_CALL_TRACE','PXPAR_MAFIA_FPS_LIMIT','PXPAR_MAFIA_DEEP_SLEEP_2S','PXPAR_MAFIA_SETTLED_DEEP_SLEEP','PXPAR_MAFIA_UPDATE_RATES','PXPAR_MAFIA_COLLISION_RATE','PXPAR_MAFIA_CLOTH_MOTION','PXPAR_MAFIA_GEOMETRY_CACHE','PXPAR_MAFIA_SLEEP_LOOKUP','SteamAppId','SteamGameId')){$environment[$name]=[Environment]::GetEnvironmentVariable($name,'Process')}
@@ -227,9 +241,9 @@ try {
     Write-Output "Update-rate experiments: collision=$useCollisionExperiment, quiet cloth=$useClothExperiment. Movement stays at native cadence."
     if($ForceDeepSleep2s){Write-Output 'DEBUG: forced freeze after 2 seconds, including airborne debris; no support or force wake.'}
     elseif(!$NormalDebrisSleep){Write-Output 'Settled debris enters deep sleep after 0.25 seconds of stable contact, or after 1.5 seconds if supported and slow. Airborne debris stays active. Support checks are grouped by spatial cell about once per two seconds, budgeted to 64 rows per packet visit with up to 0.5 seconds deferral; meaningful velocity/displacement changes wake debris immediately. Complex shape lists use private clones up to 4096 nodes.'}
-    Write-Output "Frame cap: $FpsLimit FPS (0 = uncapped). Detailed PhysX profiler: $([bool]$Diagnostics). Per-second performance samples are saved with the results."
+    Write-Output "Frame cap: $FpsLimit FPS (0 = follow loader policy). Detailed PhysX profiler: $([bool]$Diagnostics). Per-second performance samples are saved with the results."
     Write-Output "Scene: $scene."
-    Write-Output $(if($display.Windowed){'Uses current APEX PhysX settings (Medium/High exercises cloth and debris).'}else{'Fullscreen uses the highest graphics settings, APEX PhysX High included.'})
+    Write-Output $(if(-not $maxGraphics){'Uses current APEX PhysX settings (Medium/High exercises cloth and debris).'}else{'Uses the highest graphics settings, APEX PhysX High included.'})
     Write-Output ('F5/F6 change Off/Exact/Enhanced. Close the game to end the preview. ' + $(if($Seconds){'The preview also closes at the time limit. '}else{''}) + 'The launcher restores the original saves and settings.')
     $demoFlag=if($Demo){' -Demo'}else{''}
     Write-Output "Recovery after interruption: .\Mafia2_TestMode3.ps1$demoFlag -GameDirectory '$game' -RestoreOnly '$run'"

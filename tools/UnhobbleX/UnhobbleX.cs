@@ -280,7 +280,11 @@ namespace UnhobbleX
         public const int AdaptiveMode = 0x114, AdaptiveSchema = 0x118, AdaptiveQuality = 0x11C, AdaptiveLimit = 0x120, AdaptiveFrameMs = 0x124, AdaptiveRemoved = 0x128;
         public const int SoundSchema = 0x12C, SoundMuted = 0x130, EffectsPromax = 0x134;
         public const int BudgetSchema = 0x140, BudgetMode = 0x144, BudgetFixed = 0x148, BudgetFps = 0x14C, BudgetBench = 0x150;   // UnhobbleX+ effort budget (loader/par_ctl.h): schema 1 = read; mode 0 adaptive / 1 fixed; fixed %; target FPS; a benchmark's lock
+        public const int RateSchema=0x18C, RatePolicy=0x190, RateBench=0x194, RateApplied=0x198, RateEngine=0x19C, RateSync=0x1A0;
         public const int BenchmarkModeLock = 0x154;
+        public const int OwnFxSchema = 0x158, OwnFxState = 0x15C, OwnFxOurs = 0x160, OwnFxOursParticles = 0x164, OwnFxHanded = 0x168, OwnFxHandedParticles = 0x16C;   // who simulates the particle effects (loader -> UI, Modes.cs OwnFx); schema 1 = read
+        public const int OwnFxOutside = 0x170, OwnFxOutsideParticles = 0x174, OwnFxAlways = 0x178, OwnFxMoving = 0x17C;
+        public const int OwnFxStepsTotal = 0x188, OwnFxSteps = 0x7410, OwnFxStepsN = 256;                                // the unified core's steps (ParOwnStep: ms, PhysX's step count then), read with schema 1; 0 steps = none, or a loader without them
         public const int PhysXProcessor = 0x13C;                                                                         // (loader -> UI) Modes.cs Processor: which processor the game's PhysX SDK got; 0 = a loader without it
         public const int FpsSrc = 0x1400, FramesTotal = 0x1404, ClockMs = 0x1408, FpsState = 0x140C, Frames = 0x1410;
         public const int HistN = 512, FramesN = 2048, Size = 32768;
@@ -301,6 +305,14 @@ namespace UnhobbleX
                 return b;
             }
             catch (Exception) { return null; }
+        }
+        // The game's block exists but this process may not open it: the game runs as administrator and the panel does not (GOG's Cryostasis
+        // marks its exe "Run as administrator"; the loader keeps the default security, so only an elevated panel can reach it).
+        public static bool Denied(int pid)
+        {
+            try { using (MemoryMappedFile.OpenExisting("PhysXParCtl_" + pid, MemoryMappedFileRights.ReadWrite)) { } return false; }
+            catch (UnauthorizedAccessException) { return true; }
+            catch (Exception) { return false; }
         }
         public int I(int o) { return v.ReadInt32(o); }
         public float F(int o) { return v.ReadSingle(o); }
@@ -367,6 +379,7 @@ namespace UnhobbleX
     {
         public static readonly Color Bg = Color.FromArgb(24, 26, 30), Grid = Color.FromArgb(60, 64, 72), Text = Color.FromArgb(150, 156, 166), Bright = Color.FromArgb(235, 238, 242);
         public static readonly Color On = Color.FromArgb(70, 200, 120), Off = Color.FromArgb(235, 90, 80), Grey = Color.FromArgb(140, 146, 156);
+        public static readonly Color Unified = Color.FromArgb(157, 132, 206);       // the unified physics core's steps: UnhobbleX+'s violet, lightened (the overlay's step chart has the same)
     }
 
     // ------------------------------------------------------------------------------------------------ the mode switch
@@ -713,15 +726,14 @@ namespace UnhobbleX
         // inputs (set by the main form about 4x a second; everything is smoothed here)
         public double Fps = double.NaN;                      // NaN = no frame data yet: the waiting-for-a-game scene
         public bool On, HasPhysics; public int Threads = 1;
-        public int Workers = 1;                              // threads that actually took part in the recent physics steps (the rest hold the rope without pulling)
         public double Load, Share, Speedup = 1;              // PhysX work per frame (ms, one-thread equivalent), share of the frame it takes, measured speed-up
         public bool OnGpu;                                   // NVIDIA GPU PhysX: the graphics card hauls everything (rendering, shading and the PhysX effects); the CPU threads sit it out
         // smoothed state
-        bool primed; double sLoad, sShare, sT, sLogFps, sAnch, teamF = 1, workF = 1, leadX = -1;
+        bool primed; double sLoad, sShare, sT, sLogFps, sAnch, teamF = 1, leadX = -1;
         // sT = pace from the frame rate (how fast the game goes); the strain (lean, colour, sweat) comes from the physics share of the frame, Strain()
         // sAnch = how much of the slowness is NOT physics (0..1): the "game logic" load piled on top of the cargo (container, plus AI and DRM crates), heavier the worse it gets
         readonly ReadableToolTip tip = new ReadableToolTip { InitialDelay = 450, ReshowDelay = 100, AutoPopDelay = 15000 }; string tipText = "";
-        const string Help = "The team hauls each frame's physics work.\n\nHeavier cargo means more physics per frame. More threads means more pullers (Original PhysX uses one); grey ones didn't help in the last steps.\n\nThe frame rate sets how fast the team goes. How hard they lean, and their colour, show how much of each frame physics takes (the bar). When the game itself is the slow part, an orange GAME LOGIC box rides on top.";
+        const string Help = "The team hauls each frame's physics work.\n\nHeavier cargo means more physics per frame. More threads means more pullers (Original PhysX uses one).\n\nThe frame rate sets how fast the team goes. How hard they lean, and their colour, show how much of each frame physics takes (the bar). When the game itself is the slow part, an orange GAME LOGIC box rides on top.";
         void UpdateHelp(string reading)
         {
             string text = Help + "\n\n" + reading;
@@ -731,6 +743,7 @@ namespace UnhobbleX
         int cls = 1;
         double phase, scroll, roll, idleT;                   // run cycle, ground scroll, wheel angle, "waiting" clock
         readonly FramePacer anim;                            // display-paced animation tick (about 48 Hz at 144 Hz, 60 Hz at 60 Hz); a WM_TIMER one fired every 31 or 47 ms
+        public string AdminGame;                             // a supported game runs as administrator, out of this panel's reach: said instead of "Waiting for a game"
         public bool Paused;                                  // set by the main window during a manual resize: the scene stands still instead of competing for the UI thread
         readonly Stopwatch clock = Stopwatch.StartNew(); double lastT;
         readonly Font cap = new Font("Segoe UI", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -830,7 +843,7 @@ namespace UnhobbleX
                 return true;
             }
             double tl = HasPhysics ? Load : 0, ts = HasPhysics ? Share : 0;
-            if (!primed) { sLoad = tl; sShare = ts; sT = Effort(Fps); cls = ClassOf(sLoad); sLogFps = Math.Log(Math.Max(Fps, 1.0)); teamF = Math.Max(1, Math.Min(12, Threads)); workF = Math.Max(1, Math.Min(teamF, Workers)); leadX = -1; primed = true; }
+            if (!primed) { sLoad = tl; sShare = ts; sT = Effort(Fps); cls = ClassOf(sLoad); sLogFps = Math.Log(Math.Max(Fps, 1.0)); teamF = Math.Max(1, Math.Min(12, Threads)); leadX = -1; primed = true; }
             double a = 1 - Math.Exp(-dt / 0.6);
             sLoad += (tl - sLoad) * a; sShare += (ts - sShare) * a;
             // cargo class with hysteresis; items appear and disappear instantly
@@ -847,8 +860,6 @@ namespace UnhobbleX
             UpdateHelp(tt);
             var gm = Gm(Width / dpi, Height / dpi);
             teamF += (gm.nDraw - teamF) * (1 - Math.Exp(-dt / 0.25));
-            int thr = Math.Max(1, Threads);                                  // (more threads than drawn pullers: the same share of them pulls)
-            workF += (Math.Max(1, Math.Round(gm.nDraw * (double)Math.Min(Math.Max(1, Workers), thr) / thr)) - workF) * (1 - Math.Exp(-dt / 0.4));
             double s = 1.25 - 1.1 * sT;                                      // 1.25 = sprinting, 0.15 = crawling
             phase += dt * (3 + 9 * s);
             double v = 20 + 170 * s; scroll += dt * v; roll += dt * v / Math.Max(3.0, 7 * gm.sc);
@@ -1055,7 +1066,7 @@ namespace UnhobbleX
             }
             using (var tb = new SolidBrush(Color.FromArgb((int)(220 * shrug), Theme.Bright))) g.DrawString("?", head, tb, headC.X + 8 * sc, headC.Y - 20 * sc);
             using (var tb = new SolidBrush(Color.FromArgb((int)(200 * watch), Theme.Text))) g.DrawString("...", head, tb, headC.X + 8 * sc, headC.Y - 20 * sc);
-            string wait = "Waiting for a game" + new string('.', (int)(it * 1.5) % 4);
+            string wait = AdminGame != null ? AdminGame + " runs as admin: use Start game in Games" : "Waiting for a game" + new string('.', (int)(it * 1.5) % 4);
             if (gm.tiny) TinyCaption(g, wait, Color.FromArgb(150, 170, 205), gm);
             else using (var gr = new SolidBrush(Color.FromArgb(150, 170, 205))) g.DrawString(wait, head, gr, 10, tight ? 4 : 21);
         }
@@ -1147,10 +1158,10 @@ namespace UnhobbleX
             if (!HasPhysics) return Load < 0 ? "Measuring physics load..." : sAnch > LogicShown ? "No physics right now. The game itself is the slow part." : "No physics to haul right now.";
             if (sAnch > LogicShown) return "Physics is fine. The game itself is the slow part.";
             string how = t < 0.2 ? "easy" : t < 0.5 ? "steady" : t < 0.8 ? "straining" : "at its limit";      // (easy: under 12% of the frame)
-            int n = Math.Max(1, Threads), wk = Math.Max(1, Math.Min(n, Workers));
+            int n = Math.Max(1, Threads);
             if (n == 1) return "One thread hauls " + CargoName[cls] + ": " + how + ".";
             if (Speedup < 1.3) return n + " threads on " + CargoName[cls] + ": too small to split.";      // the overlay's cut-off too
-            return (wk < n ? wk + " of " + n : n.ToString()) + " threads share " + CargoName[cls] + ": " + how + ".";
+            return n + " threads share " + CargoName[cls] + ": " + how + ".";
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1193,11 +1204,8 @@ namespace UnhobbleX
             // cargo, rope, team
             float cargoRight = rearX - 23 * sc, cargoLeft = cargoRight - TrailerW * sc;
             Cargo(g, cls, cargoLeft, gy, sc, 1, roll, 0f, sAnch);
-            // the front pullers are the threads that took part in the recent steps (workF of them); the others walk along upright, holding the rope without pulling
-            var pull = new double[n];
-            for (int i = 0; i < n; i++) pull[i] = Math.Max(0, Math.Min(1, workF - (n - 1 - i)));
             var pts = new List<PointF>(); pts.Add(new PointF(cargoRight, gy - 9 * sc));
-            for (int i = 0; i < n; i++) pts.Add(Hand(rearX + i * gm.gap, gy, sc, phase + i * 0.7, stride, Lerp(0.04f, (float)lean, pull[i])));
+            for (int i = 0; i < n; i++) pts.Add(Hand(rearX + i * gm.gap, gy, sc, phase + i * 0.7, stride, lean));
             using (var rp = new Pen(Color.FromArgb(185, 185, 190), 1.8f)) g.DrawLines(rp, pts.ToArray());
             int shown = (int)Math.Ceiling(teamF);
             for (int i = 0; i < n; i++)
@@ -1206,7 +1214,7 @@ namespace UnhobbleX
                 if (i >= shown && i != n - 1) continue;
                 float px = rearX + i * gm.gap;
                 using (var sh = new SolidBrush(Color.FromArgb((int)(70 * alpha), 0, 0, 0))) g.FillEllipse(sh, px - 15 * sc, gy - 2.5f, 30 * sc, 6);
-                Puller(g, px, gy, sc, Mix(idleCol, col, pull[i]), phase + i * 0.7, stride, Lerp(0.04f, (float)lean, pull[i]), alpha * (0.7 + 0.3 * pull[i]));
+                Puller(g, px, gy, sc, col, phase + i * 0.7, stride, lean, alpha);
             }
             if (t > 0.3)                                                          // the leader sweats when the load is heavy
             {
@@ -1395,11 +1403,11 @@ namespace UnhobbleX
             }
             int n = Ms.Length; if (n == 0) return;
             float bw = (float)gw / Math.Max(n, 1);
-            using (var par = new SolidBrush(Theme.On)) using (var off = new SolidBrush(Theme.Off)) using (var small = new SolidBrush(Theme.Grey))
+            using (var par = new SolidBrush(Theme.On)) using (var off = new SolidBrush(Theme.Off)) using (var small = new SolidBrush(Theme.Grey)) using (var unified = new SolidBrush(Theme.Unified))
                 for (int i = 0; i < n; i++)
                 {
                     float bh = gh * Ms[i] / max; if (bh < 1) bh = 1; if (bh > gh) bh = gh;
-                    var b = Flags[i] == 1 ? par : (Flags[i] == 3 ? off : small);
+                    var b = Flags[i] == OwnFx.StepUnified ? unified : Flags[i] == 1 ? par : (Flags[i] == 3 ? off : small);
                     g.FillRectangle(b, padL + i * bw, padT + gh - bh, Math.Max(bw - 0.3f, 1f), bh);
                 }
         }
@@ -1416,6 +1424,77 @@ namespace UnhobbleX
     }
 
     // ------------------------------------------------------------------------------------------------ main window
+    // Matches par_rate_request. The loader owns playback settings per installation.
+    sealed class RatePicker : UserControl
+    {
+        readonly ComboBox list=new ComboBox { DropDownStyle=ComboBoxStyle.DropDownList };
+        readonly NumericUpDown custom=new NumericUpDown { Minimum=30, Maximum=1000, Value=120 };
+        static readonly int[] Values={0,60,90,120,144,165,240,2,1,-1,8192};
+        public event EventHandler Changed;
+        public static string Describe(int n)
+        {
+            return n==8192?"Follow mode settings":n==0?"Game default":n==1?"Unlimited":n==2?"Monitor refresh rate":n==-1?"Custom":n+" FPS";
+        }
+        public RatePicker(bool benchmark)
+        {
+            Controls.AddRange(new Control[]{list,custom});
+            foreach(int n in Values) if(benchmark || n!=8192) list.Items.Add(Describe(n));
+            list.SelectedIndex=8;
+            list.SelectedIndexChanged+=delegate { Arrange(); NotifyChange(); };
+            custom.ValueChanged+=delegate { NotifyChange(); };
+            Resize+=delegate { Arrange(); };
+            Arrange();
+        }
+        void NotifyChange() { if(Changed!=null)Changed(this,EventArgs.Empty); }
+        void Arrange()
+        {
+            bool show=list.SelectedIndex==9;
+            list.SetBounds(0,0,Math.Max(1,Width-(show?76:0)),Height);
+            custom.Visible=show;
+            if(show)custom.SetBounds(Width-72,0,72,Height);
+        }
+        public int Value {
+            get { return list.SelectedIndex==9?(int)custom.Value:Values[list.SelectedIndex]; }
+            set { int i=Array.IndexOf(Values,value); if(i<0){custom.Value=Math.Max(30,Math.Min(1000,value));i=9;} list.SelectedIndex=i; }
+        }
+        public void SetHelp(ReadableToolTip tips, string explanation)
+        {
+            tips.SetToolTip(this, explanation);
+            tips.SetToolTip(list, explanation);
+            tips.SetToolTip(custom, "Set a custom limit from 30 to 1000 frames per second. " + explanation);
+        }
+        public int BenchmarkWord {get {return Value==8192?8192:4096|Value;}}
+        public static string Status(Block b)
+        {
+            if(b==null)return "Connect a game to change its frame rate.";
+            if(b.I(Off.RateSchema)!=1)return "Update the game's loader for frame rate controls.";
+            if((b.I(Off.FpsState)&3)==0)return "Waiting for a supported display hook.";
+            int n=b.I(Off.RateApplied), engine=b.I(Off.RateEngine), game=b.I(Off.Game);
+            string info=n==0?"Game default":n==1?"No loader cap":n==2?"Monitor rate unknown":n+" FPS cap";
+            if(n!=0) {
+                if(engine==1)info+=game==GameId.Alice?" / game limit lifted to 144 FPS":" / smoothing off";
+                else if(game==GameId.Cryostasis)info+=" / Cryostasis pacing";
+                else if(game!=GameId.Alice)info+=" / game limits may still apply";
+            }
+            if(game==GameId.Alice && !(n!=0 && engine==1))info+=AliceLimit(b.Dir(),n==0 && b.I(Off.RatePolicy)!=0);
+            return info;
+        }
+        // Alice limits itself to about 30 FPS. UnhobbleX+ lifts that unless Game default is chosen here (liftable); with MadnessPatch the patch's own limit counts
+        // in every mode (Installer.MadnessPatchFps). Its files are beside the exe, one folder above the loader. Read at most every 5 seconds: the monitor asks on every tick.
+        static string aliceDir; static int aliceFps; static DateTime aliceNext;
+        internal static string AliceLimit(string loaderDir, bool liftable)
+        {
+            if(loaderDir!=aliceDir || DateTime.UtcNow>=aliceNext) {
+                string game=string.IsNullOrEmpty(loaderDir)?null:Path.GetDirectoryName(loaderDir.TrimEnd('\\','/'));
+                aliceFps=game==null?-2:Installer.MadnessPatchFps(game);
+                aliceDir=loaderDir; aliceNext=DateTime.UtcNow.AddSeconds(5);
+            }
+            int fps=aliceFps;
+            return fps==-2?" / Alice or MadnessPatch limit applies":fps==-1?(liftable?" / Alice stops near 30 FPS; UnhobbleX+ lifts it to 144":" / Alice's own limit applies")
+                :fps==0?" / no limit set in MadnessPatch":" / MadnessPatch allows up to "+fps+" FPS";
+        }
+    }
+
     partial class MainForm : Form
     {
         Block blk; readonly bool demo; readonly Random rnd = new Random(7);
@@ -1423,9 +1502,9 @@ namespace UnhobbleX
         bool populating; int demoTick;
         FrameLog frames = new FrameLog(); uint lastTotal; bool haveLast;
         // ---- controls
-        Label lblStatus, lblAvg, lblThreads, lblHint, lblLast, lblTimes, lblEff, lblCalls, lblFluids, lblHotkey, lblFpsHead, lblStepHead, lblFpsSrc, lblOverlay, lblOverlayPos;
+        Label lblStatus, lblAvg, lblThreads, lblHint, lblEffects, lblLast, lblTimes, lblEff, lblCalls, lblFluids, lblHotkey, lblFpsHead, lblStepHead, lblFpsSrc, lblOverlay, lblOverlayPos;
         OverlayPicker pickOverlay;
-        CheckBox chkLog, chkTop, chkBeep, chkOverlay, chkOverlayFull, chkAdaptive;
+        CheckBox chkLog, chkTop, chkBeep, chkOwnEffects, chkOverlay, chkOverlayFull, chkAdaptive;
         public bool demoAdaptive=true;   // demo only: the Adaptive 60 FPS request
         TrackBar trkThreads;
         NumericUpDown numMin, numTarget, numSplit, numMaxK;
@@ -1436,7 +1515,7 @@ namespace UnhobbleX
         int waitingOverlay = 1, waitingX, waitingY;
         sealed class SetupProfile {
             public int Threads=Installer.DefaultThreads(), Min=150, Target=80, Split=600, MaxK=64, Overlay=1, X, Y, Window=1;
-            public bool Log, Sounds=true, Keys=true, Top;
+            public bool Log, Sounds=true, Keys=true, Top, OwnEffects;   // OwnEffects: the experimental own-effects core, off unless the user turns it on
             public Dictionary<string,int> GameThreads;                // thread count per game (GameId), so one game's setting never lands on another; null in a profile from before this existed
             public int BudgetMode, BudgetFixed=70, BudgetFps=60;      // Physics budget: 0 adaptive / 1 fixed, fixed cloth effort %, adaptive target FPS
         }
@@ -1445,7 +1524,7 @@ namespace UnhobbleX
         // Threads per game (GameId -> count), and the count shown while no game is connected.
         readonly Dictionary<string,int> gameThreads=new Dictionary<string,int>();int waitingThreads=Installer.DefaultThreads();
         int ThreadsForGame(int game){int saved;return gameThreads.TryGetValue(game.ToString(),out saved)?saved:CpuTopology.DefaultThreadsFor(game);}
-        SetupProfile CaptureSetup() { return new SetupProfile { Threads=waitingThreads,GameThreads=new Dictionary<string,int>(gameThreads), Min=(int)numMin.Value, Target=(int)numTarget.Value, Split=(int)numSplit.Value, MaxK=(int)numMaxK.Value, Log=chkLog.Checked, Sounds=chkBeep.Checked, Keys=chkFKeys.Checked, Top=chkTop.Checked, Overlay=waitingOverlay, X=waitingX,Y=waitingY, Window=cmbWindow.SelectedIndex, BudgetMode=budgetMode, BudgetFixed=(int)numBudgetFixed.Value, BudgetFps=(int)numBudgetFps.Value }; }
+        SetupProfile CaptureSetup() { return new SetupProfile { Threads=waitingThreads,GameThreads=new Dictionary<string,int>(gameThreads), Min=(int)numMin.Value, Target=(int)numTarget.Value, Split=(int)numSplit.Value, MaxK=(int)numMaxK.Value, Log=chkLog.Checked, Sounds=chkBeep.Checked, Keys=chkFKeys.Checked, Top=chkTop.Checked, OwnEffects=chkOwnEffects.Checked, Overlay=waitingOverlay, X=waitingX,Y=waitingY, Window=cmbWindow.SelectedIndex, BudgetMode=budgetMode, BudgetFixed=(int)numBudgetFixed.Value, BudgetFps=(int)numBudgetFps.Value }; }
         void RestoreSetup(SetupProfile p) {
             // A profile from before per-game counts holds one global value that whichever game connected last had left there: drop it.
             gameThreads.Clear();if(p.GameThreads!=null)foreach(var pair in p.GameThreads)gameThreads[pair.Key]=Math.Max(2,Math.Min(32,pair.Value));
@@ -1453,14 +1532,20 @@ namespace UnhobbleX
             trkThreads.Value=Math.Max(2,Math.Min(trkThreads.Maximum,blk!=null?ThreadsForGame(blk.I(Off.Game)):waitingThreads));
             if(blk!=null)Write(Off.Threads,trkThreads.Value);
             numMin.Value=Clamp(p.Min,numMin); numTarget.Value=Clamp(p.Target,numTarget); numSplit.Value=Clamp(p.Split,numSplit); numMaxK.Value=Clamp(p.MaxK,numMaxK);
-            chkLog.Checked=p.Log; chkBeep.Checked=p.Sounds; chkFKeys.Checked=p.Keys; chkTop.Checked=p.Top;
+            chkLog.Checked=p.Log; chkBeep.Checked=p.Sounds; chkFKeys.Checked=p.Keys; chkTop.Checked=p.Top; chkOwnEffects.Checked=p.OwnEffects;
             cmbWindow.SelectedIndex=Math.Max(0,Math.Min(cmbWindow.Items.Count-1,p.Window));
             waitingOverlay=Math.Max(0,Math.Min(2,p.Overlay)); waitingX=OvlPos.Clamp(p.X); waitingY=OvlPos.Clamp(p.Y);
             budgetMode=p.BudgetMode==1?1:0; numBudgetFixed.Value=Clamp(p.BudgetFixed,numBudgetFixed); numBudgetFps.Value=Clamp(p.BudgetFps,numBudgetFps);
             if(blk!=null && blk.I(Off.BudgetSchema)==1) Write(Off.BudgetMode,budgetMode);
             BenchmarksView.FixedBudget=(int)numBudgetFixed.Value; UpdateBudgetUi();
         }
-        void LoadSetup() { try { if(File.Exists(ProfilePath)) RestoreSetup(new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<SetupProfile>(File.ReadAllText(ProfilePath))); } catch { } }
+        void LoadSetup() { try { if(File.Exists(ProfilePath)) RestoreSetup(new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<SetupProfile>(File.ReadAllText(ProfilePath))); } catch { } PublishOwnEffects(); }
+        // Tells the set-up games what the checkbox says (a file next to each loader, OwnEffectsSwitch). Previews and tests with their own settings file never touch game folders.
+        void PublishOwnEffects() {
+            if(demo || SettingsPathOverride!=null)return;
+            OwnEffectsSwitch.Set(chkOwnEffects.Checked);
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate {try {OwnEffectsSwitch.SyncGames(GameDiscovery.Read(false).Games);} catch(Exception) {}});
+        }
         void SaveSetup() {
             string path=ProfilePath, temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
             Directory.CreateDirectory(Path.GetDirectoryName(path));
@@ -1476,7 +1561,8 @@ namespace UnhobbleX
         void ConfigureAutosave() {
             saveTimer.Tick+=delegate { FlushSettings(); };
             foreach(var n in new[]{numMin,numTarget,numSplit,numMaxK}) n.ValueChanged+=delegate { RequestSave(); };
-            foreach(var c in new[]{chkLog,chkTop,chkBeep,chkFKeys,chkOverlay,chkOverlayFull}) c.CheckedChanged+=delegate { RequestSave(); };
+            foreach(var c in new[]{chkLog,chkTop,chkBeep,chkFKeys,chkOwnEffects,chkOverlay,chkOverlayFull}) c.CheckedChanged+=delegate { RequestSave(); };
+            chkOwnEffects.CheckedChanged+=delegate { if(settingsReady && !populating) PublishOwnEffects(); };
             trkThreads.ValueChanged+=delegate { RequestSave(); };
             cmbWindow.SelectedIndexChanged+=delegate { RequestSave(); };
             settingsReady=true;
@@ -1675,11 +1761,12 @@ namespace UnhobbleX
             chkLog.CheckedChanged += delegate { if (!populating) Write(Off.LogStats, chkLog.Checked ? 1 : 0); };
             grpAdv.Controls.Add(chkLog); y += 28;
             btnDefaults = new Button { Text = "Defaults", Location = new Point(10, y), Size = new Size(90, 26) };
-            btnDefaults.Click += delegate { var p=CaptureSetup(); var defaults=new SetupProfile(); defaults.Overlay=p.Overlay; defaults.X=p.X; defaults.Y=p.Y; defaults.Window=p.Window; RestoreSetup(defaults); shortcutEditor.ResetDefaults(); };
+            btnDefaults.Click += delegate { var p=CaptureSetup(); var defaults=new SetupProfile(); defaults.Overlay=p.Overlay; defaults.X=p.X; defaults.Y=p.Y; defaults.Window=p.Window; RestoreSetup(defaults); shortcutEditor.ResetDefaults(); if(ratePicker.Enabled){ratePicker.Value=1;rateAll.Checked=false;} };
             monitorPage.Controls.Add(btnDefaults);
             lblSaveStatus=Add(new Label { ForeColor=Color.Firebrick, Visible=false },LX,0,LW,24);
 
             var live = Add(new Label { Text = "PHYSICS / fluid collision", Font = new Font("Segoe UI", 10f, FontStyle.Bold) }, LX, 0, LW, 24); live.Name = "liveHead";
+            lblEffects = Add(new Label(), LX, 0, LW, 18);
             lblLast = Add(new Label(), LX, 0, LW, 18); lblTimes = Add(new Label(), LX, 0, LW, 18); lblAvg = Add(new Label(), LX, 0, LW, 34); lblEff = Add(new Label(), LX, 0, LW, 18);
             lblCalls = Add(new Label(), LX, 0, LW, 34); lblFluids = Add(new Label(), LX, 0, LW, 34);
             lblGpuNote = Add(new Label { ForeColor = Color.DimGray, Visible = false, Text = GpuNotice.PopupTitle + ". " + GpuNotice.Monitor }, LX, 0, LW, 50);
@@ -1689,6 +1776,7 @@ namespace UnhobbleX
             chkBeep.CheckedChanged += delegate { if(!populating) { SyncSoundSetting(); if(!chkBeep.Checked) ModeSounds.Stop(); } };
             chkFKeys = Add(new CheckBox { Text = "Enable global F5 / F6 / F7 / F8 keys", AutoSize = true, Checked = true }, LX, 0, 430, 20);
             chkFKeys.CheckedChanged += delegate { RegisterFKeys(); };
+            chkOwnEffects = Add(new CheckBox { Text = "Experimental: unified physics core", AutoSize = true }, LX, 0, 430, 20);
             CreateShortcuts();
 
             // ---------------- right column (positions: LayoutUi)
@@ -1767,7 +1855,7 @@ namespace UnhobbleX
             int s = (chkAdaptive.Visible ? 24 : 0) + (GpuView ? 7 : 0);
             s = s * 31 + TextH(lblGpuNote, lastCw);
             s = s * 31 + TextH(lblBudgetNote, lastCw - 20);
-            foreach (var row in new[] { lblLast, lblTimes, lblAvg, lblEff, lblCalls, lblFluids }) s = s * 31 + TextH(row, lastCw);
+            foreach (var row in new[] { lblEffects, lblLast, lblTimes, lblAvg, lblEff, lblCalls, lblFluids }) s = s * 31 + TextH(row, lastCw);
             int hintWidth = DenseControls ? lastCw : lastCw - 20;
             int posWidth = DenseControls ? lastCw - OverlayPreviewWidth(lastCw) - 10 : lastCw - 20;
             return ((s * 31 + TextH(lblOverlay, hintWidth)) * 31 + TextH(lblOverlayPos, posWidth)) * 31 + TextH(lblHotkey, lastCw);
@@ -1830,15 +1918,59 @@ namespace UnhobbleX
         // (ParCtl.bl2_adaptive_mode; Fixed = standard simulation detail).  Benchmarks lock the fixed level themselves (BenchmarksView.FixedBudget).
         Button btnBudget; GroupBox grpBudget; ComboBox cmbBudget; NumericUpDown numBudgetFps, numBudgetFixed; Label lblBudgetFps, lblBudgetFixed, lblBudgetNote;
         bool budgetOpen; int budgetMode;
+        RatePicker ratePicker;
+        CheckBox rateAll;
+        Label rateTitle,rateStatus;
+        Block rateSource;
+        bool loadingRate;
+        string rateError="";
+        void SaveRate()
+        {
+            if(loadingRate || blk==null || blk!=rateSource || blk.I(Off.RateBench)!=0 || blk.I(Off.RateSchema)!=1)return;
+            int word=ratePicker.Value|(rateAll.Checked?2048:0);
+            blk.Set(Off.RatePolicy,word);
+            rateError="";
+            try {
+                string dir=blk.Dir();
+                if(string.IsNullOrEmpty(dir))throw new IOException("Game folder unavailable.");
+                File.WriteAllText(Path.Combine(dir,"unhobblex_fps.txt"),"UX1 "+word,System.Text.Encoding.ASCII);
+            } catch(Exception ex) { rateError="Live only. "+ex.Message; }
+            SyncRate();
+        }
+        void SyncRate()
+        {
+            if(ratePicker==null)return;
+            bool available=blk!=null && blk.I(Off.RateSchema)==1;
+            if(rateSource!=blk || (available && !ratePicker.Enabled && blk.I(Off.RateBench)==0)) {
+                loadingRate=true;
+                rateSource=blk; rateError="";
+                int word=available?blk.I(Off.RatePolicy):1;
+                ratePicker.Value=word&1023;
+                rateAll.Checked=(word&2048)!=0;
+                loadingRate=false;
+            }
+            bool locked=available && blk.I(Off.RateBench)!=0;
+            ratePicker.Enabled=rateAll.Enabled=available && !locked;
+            string detail=rateError.Length>0?rateError:(locked?"Benchmark / ":"")+RatePicker.Status(blk);
+            if(rateStatus.Text!=detail) {rateStatus.Text=detail;tips.SetToolTip(rateStatus,detail);}
+        }
         void CreateBudget()
         {
+            rateTitle=Add(new Label {Text="Frame rate limit for this game",Visible=false},LX,0,LW,24);
+            ratePicker=Add(new RatePicker(false){Visible=false},LX,0,LW,28);
+            rateAll=Add(new CheckBox{Text="Also apply to Original and UnhobbleX",Visible=false},LX,0,LW,28);
+            rateStatus=Add(new Label{AutoEllipsis=true,Visible=false,ForeColor=Color.DimGray},LX,0,LW,44);
+            ratePicker.SetHelp(tips,"Applies to Plus and Max by default. VSync stays as configured. Engine limits can still restrict FPS.");
+            tips.SetToolTip(rateAll,"Use this frame rate limit in Original PhysX and UnhobbleX as well as Plus and Max.");
+            ratePicker.Changed+=delegate{SaveRate();};
+            rateAll.CheckedChanged+=delegate{SaveRate();};
             btnBudget = Add(new Button { Text = "Physics budget ▾", Visible = false }, LX, 0, 190, 28);
             btnBudget.Click += delegate { budgetOpen = !budgetOpen; LayoutBelow(); };
-            grpBudget = Add(new GroupBox { Text = "UnhobbleX+ and Max effort · applies immediately", Visible = false }, LX, 0, LW, 170);
+            grpBudget = Add(new GroupBox { Text = "Physics budget · applies immediately", Visible = false }, LX, 0, LW, 170);
             cmbBudget = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
             cmbBudget.Items.AddRange(new object[] { "Adaptive: aim for the target frame rate", "Fixed: the same work on every PC" });
             cmbBudget.SelectedIndex = 0;
-            lblBudgetFps = new Label { Text = "Target frame rate (FPS)", AutoEllipsis = true };
+            lblBudgetFps = new Label { Text = "Adaptive physics target (FPS)", AutoEllipsis = true };
             numBudgetFps = new NumericUpDown { Minimum = 30, Maximum = 240, Value = 60, Increment = 5 };
             lblBudgetFixed = new Label { Text = "Fixed cloth effort (% of the game's)", AutoEllipsis = true };
             numBudgetFixed = new NumericUpDown { Minimum = 40, Maximum = 100, Value = 70, Increment = 5 };
@@ -1901,12 +2033,13 @@ namespace UnhobbleX
         void SetExtraVisibility(bool visible)
         {
             bool cpu = visible && !GpuView;
-            foreach (Control control in new Control[] { btnDefaults,chkBeep,chkFKeys,chkTop }) control.Visible=visible;
+            foreach (Control control in new Control[] { btnDefaults,chkBeep,chkFKeys,chkOwnEffects,chkTop }) control.Visible=visible;
             foreach (Control control in new Control[] { lblThreads,trkThreads,lblHint,btnScheduling,
-                leftContent.Controls["liveHead"],lblLast,lblTimes,lblAvg,lblEff,lblCalls,lblFluids }) control.Visible=cpu;
+                leftContent.Controls["liveHead"],lblEffects,lblLast,lblTimes,lblAvg,lblEff,lblCalls,lblFluids }) control.Visible=cpu;
             lblGpuNote.Visible=visible && GpuView;
             grpAdv.Visible=cpu && schedulingOpen;
             btnBudget.Visible=cpu; grpBudget.Visible=cpu && budgetOpen;
+            rateTitle.Visible=ratePicker.Visible=rateAll.Visible=rateStatus.Visible=visible;
             btnShortcuts.Visible=visible;
             shortcutEditor.Visible=visible && shortcutsOpen;
             if(!visible)shortcutEditor.EndCapture();
@@ -1920,6 +2053,10 @@ namespace UnhobbleX
                 Place(btnDefaults,LX,y,100,28); y+=34;
                 if(GpuView) { int gh=TextH(lblGpuNote,cw); Place(lblGpuNote,LX,y,cw,gh); y+=gh+8; }
                 else y=PutThreads(y,cw);
+                Place(rateTitle,LX,y,cw,22); y+=23;
+                Place(ratePicker,LX,y,cw,28); y+=31;
+                Place(rateAll,LX,y,cw,36); y+=38;
+                Place(rateStatus,LX,y,cw,44); y+=48;
                 y=PutPhysics(y,cw);
                 Place(chkTop,LX,y,cw,24); y+=32;
                 btnShortcuts.Text=shortcutsOpen?"Keyboard shortcuts ▴":"Keyboard shortcuts ▾";
@@ -1943,11 +2080,11 @@ namespace UnhobbleX
             if (!GpuView)
             {
                 Place(leftContent.Controls["liveHead"], LX, y, cw, 24); y += 30;
-                foreach (var row in new[] { lblLast, lblTimes, lblAvg, lblEff, lblCalls, lblFluids }) { int hg = TextH(row, cw); Place(row, LX, y, cw, hg); if (hg > 0) y += hg + 2; }
+                foreach (var row in new[] { lblEffects, lblLast, lblTimes, lblAvg, lblEff, lblCalls, lblFluids }) { int hg = TextH(row, cw); Place(row, LX, y, cw, hg); if (hg > 0) y += hg + 2; }
                 y += 8;
             }
             physSig = PhysSig();
-            Place(chkBeep,LX,y,cw,24); y += 28; Place(chkFKeys,LX,y,cw,24); y += 32;
+            Place(chkBeep,LX,y,cw,24); y += 28; Place(chkFKeys,LX,y,cw,24); y += 28; Place(chkOwnEffects,LX,y,cw,24); y += 32;
             return y;
         }
 
@@ -2197,9 +2334,11 @@ namespace UnhobbleX
         }
 
         // ---------------------------------------------------------------- connection
+        string adminGame;           // a supported game whose block this panel may not open (it runs as administrator); shown while waiting
         void Connect()
         {
-            foreach (var nm in new[] { "Borderlands2", "metro2033", "MetroLL", "mafia2", "ShippingPC-BmGame", "BatmanAC", "MirrorsEdge", "cryostasis", "minisim", "fpstest" })       // minisim / fpstest = my test harnesses
+            adminGame = null; if (hobble != null) hobble.AdminGame = null;
+            foreach (var nm in new[] { "Borderlands2", "metro2033", "MetroLL", "mafia2", "ShippingPC-BmGame", "BatmanAC", "MirrorsEdge", "cryostasis", "AliceMadnessReturns", "minisim", "fpstest" })       // minisim / fpstest = my test harnesses
                 foreach (var p in Process.GetProcessesByName(nm))
                     using (p)
                     {
@@ -2213,7 +2352,9 @@ namespace UnhobbleX
                             RegisterKey();
                             return;
                         }
+                        if (adminGame == null && Block.Denied(p.Id)) adminGame = FriendlyGameName(p.ProcessName) ?? p.ProcessName;
                     }
+            if (hobble != null) hobble.AdminGame = adminGame;
         }
         static decimal Clamp(int v, NumericUpDown n) { return Math.Max(n.Minimum, Math.Min(n.Maximum, v)); }
 
@@ -2294,21 +2435,23 @@ namespace UnhobbleX
             tips.SetToolTip(btnDefaults, "Reset the controls in Extra settings, including all keyboard shortcuts and their enable switches. Changes take effect immediately. Your overlay position and game mode stay as they are.");
             tips.SetToolTip(chkTop, "Keep this panel above other windows.");
             tips.SetToolTip(chkBeep, "Play a sound when switching modes. Controls both panel and in-game sounds; update older game installations to use both.");
+            tips.SetToolTip(chkOwnEffects, "Off by default; still being tested. UnhobbleX simulates particle fluids in UnhobbleX+ for Borderlands 2, Metro: Last Light, Mirror's Edge, Batman: Arkham Asylum and Batman: Arkham City. Max also supports this in Borderlands 2 and Mirror's Edge.\n\nWorks while the game runs. On: effects the game creates from then on are UnhobbleX's, and effects that went back to the PhysX core when you switched this off or changed mode return to UnhobbleX. Effects created while it was off stay with PhysX until the game creates them anew (in Last Light, at the next level or benchmark loop). Off: they go back to the PhysX core at once. Original and Exact are not affected.");
             tips.SetToolTip(chkFKeys, "Register the enabled main shortcuts while the panel is open. Choose keys under Keyboard shortcuts.\n\nEach action's enable switch also controls the updated loader in the game. par_nokeys.txt disables the loader's main shortcuts.");
             tips.SetToolTip(cmbWindow, "Choose how much recent frame history to show. Shorter windows react faster; longer ones smooth out variation.");
             tips.SetToolTip(btnExpand, "Enlarge this compact window to show the full monitor and settings.");
             tips.SetToolTip(fpsPanel, "NOW shows recent FPS. Average and 1% low cover the selected time window. Frame time is the time between rendered frames, in milliseconds.");
             tips.SetToolTip(fpsChart, "Recent FPS, coloured by threading on or off. Compare the same scene to see how frame rate changes.");
             tips.SetToolTip(coresChart, "CPU load for each logical processor and for the whole system.");
-            tips.SetToolTip(stepChart, "Time spent in each recorded physics collision step, in milliseconds. Lower bars mean faster steps.");
+            tips.SetToolTip(stepChart, "Time spent in each recorded physics collision step, in milliseconds. Lower bars mean faster steps. Purple bars are steps of the experimental unified physics core.");
             tips.SetToolTip(lblFpsHead, tips.GetToolTip(fpsChart));
             tips.SetToolTip(lblStepHead, tips.GetToolTip(stepChart));
             tips.SetToolTip(lblFpsSrc, "How frame timing is being captured and whether frames are arriving.");
             tips.SetToolTip(grpAdv, "Adjust how physics work is split between threads. Changes apply immediately. The controls used depend on the game and physics stage.");
             tips.SetToolTip(leftContent.Controls["liveHead"], "Timing and task counts from the collision and cloth stages handled by UnhobbleX.");
+            tips.SetToolTip(lblEffects, "Who simulates the game's particle effects right now: UnhobbleX's unified physics core or the PhysX core. Shown for Borderlands 2, Metro: Last Light, Mirror's Edge, Batman: Arkham Asylum and Batman: Arkham City. Effects created while another mode was selected, or while the unified core was off, stay with PhysX until the game creates them again.");
             tips.SetToolTip(lblLast, "The latest parallel step: packets or cloths, particles, tasks and helper threads. Tasks are pieces of work shared between the threads.");
             tips.SetToolTip(lblTimes, "Work adds up the time spent on all tasks. Wall time is how long the step took to finish.");
-            tips.SetToolTip(lblAvg, "Average and slowest recent physics steps, grouped by threading on or off. Compare results from the same scene.");
+            tips.SetToolTip(lblAvg, "Average and slowest recent physics steps, grouped by threading on or off, and the unified physics core's own steps while it runs effects. Compare results from the same scene.");
             tips.SetToolTip(lblEff, "Efficiency is summed task time divided by elapsed step time and the thread count. A long busiest-thread time can point to uneven work sharing.");
             tips.SetToolTip(lblCalls, "How many steps ran in parallel, stayed on one thread because they were small, ran with threading off, or found the workers busy. Cloth counters give more detail about single-threaded steps.");
             tips.SetToolTip(lblFluids, "Fluid objects created by the game. SPH particles interact with each other; no-interaction particles move independently. Hardware counts fluids the game requested for GPU processing.");
@@ -2406,6 +2549,7 @@ namespace UnhobbleX
         void UpdateMode()
         {
             SyncSoundSetting();
+            SyncRate();
             ModeView v = CurrentModeView();
             modeView = v;
             modeSwitch.SetView(v);
@@ -2626,10 +2770,17 @@ namespace UnhobbleX
             RefreshLive(blk);
         }
 
+        // The "Effects:" row: empty for a game or loader that does not say who simulates its effects.
+        void ShowEffects(string text, OwnFx.Tone tone)
+        {
+            lblEffects.Text = text ?? "";
+            lblEffects.ForeColor = tone == OwnFx.Tone.Good ? Color.FromArgb(30, 120, 60) : tone == OwnFx.Tone.Warn ? Color.FromArgb(170, 95, 0) : tone == OwnFx.Tone.Bad ? Color.Firebrick : lblLast.ForeColor;
+        }
+
         void ClearLive()
         {
             leftContent.Controls["liveHead"].Text="PHYSICS · waiting for a game";
-            lblLast.Text = lblTimes.Text = lblAvg.Text = lblEff.Text = lblCalls.Text = lblFluids.Text = "";
+            lblEffects.Text = lblLast.Text = lblTimes.Text = lblAvg.Text = lblEff.Text = lblCalls.Text = lblFluids.Text = "";
             stepChart.Ms = new float[0]; stepChart.Flags = new int[0]; stepChart.Invalidate();
             UpdateOverlayUi();
             fpsPanel.S = new FpsStats(); fpsPanel.Note = "Waiting for the game to start rendering."; fpsPanel.Invalidate(); hobble.Fps = double.NaN; fpsChart.Fps = new float[0]; fpsChart.Note = "Start a game to see frame-rate history."; fpsChart.Invalidate(); lblFpsSrc.Text = "";
@@ -2639,7 +2790,14 @@ namespace UnhobbleX
         // friendly name from the process (the 2.8.3 hook serves several games, so the core id alone is not enough)
         static string GameName(Block b)
         {
-            string n = (b.Name ?? "").ToLowerInvariant();
+            string f = FriendlyGameName(b.Name);
+            if (f != null) return f;
+            if (b.I(Off.Game) == 3) return "PhysX 2.8.1 game";
+            return b.I(Off.Game) == 2 ? "Borderlands 2" : (b.I(Off.Game) == 1 ? "PhysX 2.8.3 game" : "unknown core");
+        }
+        static string FriendlyGameName(string process)
+        {
+            string n = (process ?? "").ToLowerInvariant();
             if (n.StartsWith("borderlands2")) return "Borderlands 2";
             if (n.StartsWith("metro2033")) return "Metro 2033";
             if (n.StartsWith("metroll")) return "Metro: Last Light";
@@ -2648,8 +2806,8 @@ namespace UnhobbleX
             if (n.StartsWith("mafia2")) return "Mafia II";
             if (n.StartsWith("mirrorsedge")) return "Mirror's Edge";
             if (n.StartsWith("cryostasis")) return "Cryostasis";
-            if (b.I(Off.Game) == 3) return "PhysX 2.8.1 game";
-            return b.I(Off.Game) == 2 ? "Borderlands 2" : (b.I(Off.Game) == 1 ? "PhysX 2.8.3 game" : "unknown core");
+            if (n.StartsWith("alicemadnessreturns")) return "Alice: Madness Returns";
+            return null;
         }
 
         void RefreshLive(Block b)
@@ -2670,6 +2828,12 @@ namespace UnhobbleX
             // Only read/build the physics chart and detailed strings when they can be seen.
             if (!compact && WindowState != FormWindowState.Minimized)
             {
+                {
+                    OwnFx.Tone tone;
+                    string fx = OwnFx.Line(b.I(Off.OwnFxSchema), b.I(Off.OwnFxState), b.I(Off.OwnFxOurs), b.I(Off.OwnFxOursParticles), b.I(Off.OwnFxHanded), b.I(Off.OwnFxHandedParticles), b.I(Off.OwnFxOutside), b.I(Off.OwnFxOutsideParticles),
+                        b.I(Off.OwnFxAlways), b.I(Off.OwnFxMoving), b.I(Off.Enabled) != 0 && b.I(Off.EffectsMode) == 1, out tone);
+                    ShowEffects(fx, tone);
+                }
                 lblLast.Text = string.Format("Last parallel step: {0} {4}, {1} particles → {2} tasks, {3} helper threads", b.I(Off.LastPackets), b.I(Off.LastParticles), b.I(Off.LastTasks), b.I(Off.LastWoken), b.I(Off.LastKind) == 1 ? "cloths" : "packets");
                 float work = b.F(Off.LastWork), wall = b.F(Off.LastWall);
                 lblTimes.Text = string.Format("That step: {0:0.00} ms of work finished in {1:0.00} ms", work, wall);
@@ -2678,18 +2842,13 @@ namespace UnhobbleX
                 lblFluids.Text = b.I(Off.Game) == 2
                     ? string.Format("Fluids created by the game: {0} no-interaction, {1} SPH, {2} other ({3} flagged hardware)", b.I(Off.FluidsNopi), b.I(Off.FluidsSph), b.I(Off.FluidsOther), b.I(Off.FluidsHw))
                     : "";
-                // fluid step history ring
-                uint total = (uint)b.I(Off.HistTotal); int n = (int)Math.Min(total, (uint)Off.HistN);
-                if (n > 0)
+                // step history: PhysX's ring and the unified core's, in the order the steps happened (the core's newest slots may be half written, so they are left out, as the overlay does)
+                uint total = (uint)b.I(Off.HistTotal), ownTotal = b.I(Off.OwnFxSchema) == 1 ? (uint)b.I(Off.OwnFxStepsTotal) : 0;
+                int n = (int)Math.Min(total, (uint)Off.HistN), nOwn = (int)Math.Min(ownTotal, (uint)Off.OwnFxStepsN - 8);
+                if (n + nOwn > 0)
                 {
-                    var raw = b.Bytes(Off.Hist, Off.HistN * 8);
-                    int show = Math.Min(n, 400);
-                    var ms = new float[show]; var fl = new int[show];
-                    for (int i = 0; i < show; i++)
-                    {
-                        uint idx = (total - (uint)show + (uint)i) % (uint)Off.HistN;
-                        ms[i] = BitConverter.ToSingle(raw, (int)idx * 8); fl[i] = BitConverter.ToInt32(raw, (int)idx * 8 + 4);
-                    }
+                    float[] ms; int[] fl;
+                    OwnFx.MergeSteps(b.Bytes(Off.Hist, Off.HistN * 8), total, Off.HistN, n, nOwn > 0 ? b.Bytes(Off.OwnFxSteps, Off.OwnFxStepsN * 8) : null, ownTotal, Off.OwnFxStepsN, nOwn, 400, out ms, out fl);
                     stepChart.Ms = ms; stepChart.Flags = fl; stepChart.Invalidate();
                     lblAvg.Text = WindowStats(ms, fl);
                 }
@@ -2737,10 +2896,9 @@ namespace UnhobbleX
             hobble.Fps=fpsPanel.S.Any?fpsPanel.S.Now:double.NaN;
             double frameMs=fpsPanel.S.FrameMs;
             bool known=dFr>0 && dp>=0 && ds>=0 && dOff>=0 && (dp==0 || par>0) && (ds==0 || small>0) && (dOff==0 || off>0) && !double.IsNaN(work) && !double.IsInfinity(work);
-            if(frameMs<=0 || !known || work<=0) { hobble.Workers=1; hobble.HasPhysics=false; hobble.Load=known && frameMs>0?0:-1; hobble.Share=0; hobble.Speedup=1; return; }
+            if(frameMs<=0 || !known || work<=0) { hobble.HasPhysics=false; hobble.Load=known && frameMs>0?0:-1; hobble.Share=0; hobble.Speedup=1; return; }
             hobble.HasPhysics=true; hobble.Load=work; hobble.Share=Math.Min(0.95,wall/frameMs); hobble.Speedup=work/Math.Max(wall,1e-6);
             // the threads that really pulled: the helpers woken for the last parallel step plus the game's own thread, when the parallel steps are most of the physics time
-            hobble.Workers=hobble.On && dp*par>=serial && dp>0 ? Math.Max(1,Math.Min(hobble.Threads,b.I(Off.LastWoken)+1)) : 1;
         }
 
         void UpdateFps(long nowMs, string note)
@@ -2769,10 +2927,10 @@ namespace UnhobbleX
 
         static string WindowStats(float[] ms, int[] fl)
         {
-            double[] sum = new double[4]; double[] max = new double[4]; int[] cnt = new int[4];
-            for (int i = 0; i < ms.Length; i++) { int k = fl[i] & 3; sum[k] += ms[i]; cnt[k]++; if (ms[i] > max[k]) max[k] = ms[i]; }
+            double[] sum = new double[5]; double[] max = new double[5]; int[] cnt = new int[5];      // 1..3: PhysX's steps by flag, 4: the unified core's
+            for (int i = 0; i < ms.Length; i++) { int k = fl[i] == OwnFx.StepUnified ? 4 : fl[i] & 3; sum[k] += ms[i]; cnt[k]++; if (ms[i] > max[k]) max[k] = ms[i]; }
             Func<int, string> one = delegate (int k) { return cnt[k] == 0 ? "-" : string.Format("avg {0:0.00}, worst {1:0.0} ms", sum[k] / cnt[k], max[k]); };
-            return string.Format("Last {0} steps:\n  hook ON: {1}    |    hook OFF: {2}", ms.Length, one(1), one(3));
+            return string.Format("Last {0} steps:\n  hook ON: {1}    |    hook OFF: {2}", ms.Length, one(1), one(3)) + (cnt[4] == 0 ? "" : "\n  unified core (purple bars): " + one(4));
         }
 
         // ---------------------------------------------------------------- demo (layout preview)
@@ -2792,6 +2950,7 @@ namespace UnhobbleX
             UpdateMode();                                                       // (what --game, --bridge and --mode set, and what a click changed)
             compactInfo.Text = GpuView ? "PhysX on the graphics card  ·  CPU threads off" : "8 threads  ·  PhysX 3.51 ms / step";
             lblFpsSrc.Text = "counted via Direct3D 9";
+            { OwnFx.Tone tone = OwnFx.Tone.Plain; string fx = demoOwnFx == null ? null : OwnFx.Line(1, demoOwnFx[0], demoOwnFx[1], demoOwnFx[2], demoOwnFx[3], demoOwnFx[4], demoOwnFx[5], demoOwnFx[6], demoOwnFx[7], demoOwnFx[8], demoPhys == PhysMode.Enhanced || demoPhys == PhysMode.ProMax, out tone); ShowEffects(fx, tone); }
             lblLast.Text = "Last parallel step: 185 packets, 4729 particles → 201 tasks, 7 helper threads";
             lblTimes.Text = "That step: 23.16 ms of work finished in 3.51 ms";
             lblAvg.Text = "Last 400 steps:\n  hook ON: avg 0.78, worst 3.5 ms    |    hook OFF: avg 5.21, worst 23.2 ms";
@@ -2800,14 +2959,21 @@ namespace UnhobbleX
             lblFluids.Text = "Fluids created by the game: 11 no-interaction, 0 SPH, 0 other (0 flagged hardware)";
             int n = 400; var ms2 = new float[n]; var fl = new int[n];
             for (int i = 0; i < n; i++) { bool offp = i > 150 && i < 230; double burst = Math.Max(0, Math.Sin(i / 23.0)) * (offp ? 14 : 2.6); ms2[i] = (float)(0.2 + burst + rnd.NextDouble() * 0.5); fl[i] = offp ? 3 : (ms2[i] < 0.25f ? 2 : 1); }
+            if (demoOwnFx != null && (demoOwnFx[0] & (OwnFx.Armed | OwnFx.Stopped)) == OwnFx.Armed && demoOwnFx[1] > 0 && (demoPhys == PhysMode.Enhanced || demoPhys == PhysMode.ProMax))
+            {                                                                   // (--ownfx with effects on the unified core: its steps, alone or among PhysX's when some effects are PhysX's)
+                bool mixed = demoOwnFx[3] + demoOwnFx[5] > 0;
+                for (int i = 0; i < n; i++) if (!mixed || i % 2 == 0) { fl[i] = OwnFx.StepUnified; ms2[i] = (float)(0.9 + 1.4 * Math.Max(0, Math.Sin(i / 31.0)) + (i % 19 == 0 ? 2.2 : 0) + rnd.NextDouble() * 0.4); } else fl[i] = 1;
+                lblAvg.Text = WindowStats(ms2, fl);
+            }
             stepChart.Ms = ms2; stepChart.Flags = fl; stepChart.Invalidate();
             UpdateFps(demoNow, demoFps == 0 ? "Waiting for frames ... the counter starts about 8 s after the game's PhysX started and needs the game to be rendering." : "");     // (--fps 0: no frame data yet)
             if (!compact && PhysSig() != physSig) LayoutUi();
             hobble.OnGpu = modeView.OnGpu; fpsChart.Gpu = modeView.OnGpu; hobble.On = HookOn; hobble.Fps = demoFps == 0 ? double.NaN : (demoFps > 0 ? demoFps : 60); hobble.HasPhysics = demoLoad >= 0 && !hobble.OnGpu;
-            hobble.Threads = HookOn ? 8 : 1; hobble.Workers = HookOn ? demoWorkers : 1; hobble.Load = Math.Max(0, demoLoad); hobble.Speedup = HookOn ? 5.9 : 1;
+            hobble.Threads = HookOn ? 8 : 1; hobble.Load = Math.Max(0, demoLoad); hobble.Speedup = HookOn ? 5.9 : 1;
             hobble.Share = demoShare >= 0 ? demoShare : (HookOn ? 0.1 : 0.4) * demoLoad / 7.0;
         }
-        uint demoNow; public double demoFps = -1, demoLoad = 7, demoShare = -1; public int demoWorkers = 8;
+        public int[] demoOwnFx;                                                  // demo only (--ownfx): state, ours, particles, handed, particles, outside, particles, always, moving
+        uint demoNow; public double demoFps = -1, demoLoad = 7, demoShare = -1;
     }
 
     static class Program
@@ -2867,11 +3033,11 @@ namespace UnhobbleX
             }
             int fi = Array.IndexOf(args, "--fps"); if (fi >= 0 && fi + 1 < args.Length) f.demoFps = double.Parse(args[fi + 1], System.Globalization.CultureInfo.InvariantCulture);
             int li = Array.IndexOf(args, "--load"); if (li >= 0 && li + 1 < args.Length) f.demoLoad = double.Parse(args[li + 1], System.Globalization.CultureInfo.InvariantCulture);      // PhysX ms per frame; -1 = idle
-            int wki = Array.IndexOf(args, "--workers"); if (wki >= 0 && wki + 1 < args.Length) f.demoWorkers = int.Parse(args[wki + 1], System.Globalization.CultureInfo.InvariantCulture);   // threads that pulled (of 8)
             int hi = Array.IndexOf(args, "--share"); if (hi >= 0 && hi + 1 < args.Length) f.demoShare = double.Parse(args[hi + 1], System.Globalization.CultureInfo.InvariantCulture);   // share of the frame
             int oi = Array.IndexOf(args, "--ovl"); if (oi >= 0 && oi + 1 < args.Length) f.demoOverlayMode = args[oi + 1] == "full" ? 2 : args[oi + 1] == "on" ? 1 : 0;                                     // overlay switch in the demo
             int osi = Array.IndexOf(args, "--ovl-status"); if (osi >= 0 && osi + 1 < args.Length) { int code = int.Parse(args[osi + 1]); f.demoOverlayStatus = code == 9 ? 0 : (OvlStatus.Supported | code); }   // what the "loader" reports; 9 = a loader without the overlay
             int opi = Array.IndexOf(args, "--ovl-pos"); if (opi >= 0 && opi + 1 < args.Length) { int px, py; if (OvlPos.TryParse(args[opi + 1], out px, out py)) { f.demoOverlayPosX = px; f.demoOverlayPosY = py; } }   // where the overlay sits: an anchor word or X,Y in percent
+            int ofx = Array.IndexOf(args, "--ownfx"); if (ofx >= 0 && ofx + 1 < args.Length) { var parts = args[ofx + 1].Split(','); if (parts.Length == 9) f.demoOwnFx = Array.ConvertAll(parts, int.Parse); }   // the "Effects:" row, as the loader would report it
             int opw = Array.IndexOf(args, "--ovl-pos-word"); if (opw >= 0 && opw + 1 < args.Length) f.demoOverlayPosWord = long.Parse(args[opw + 1]) & 0xFFFFFFFFL;   // the raw word the "loader" reports; 0 = a loader without positions
             int gmi = Array.IndexOf(args, "--game"); if (gmi >= 0 && gmi + 1 < args.Length)           // the demo's pretend game: the modes on offer differ
                 switch (Choice("--game", args[gmi + 1], "metro", "arkham", "bl2", "me", "none", "nohook")) { case "bl2": f.demoGame = GameId.Borderlands2; break; case "me": f.demoGame = GameId.MirrorsEdge; break; case "arkham": f.demoGame = GameId.Arkham; break; case "none": f.demoGame = MainForm.DemoNoGame; break; case "nohook": f.demoGame = MainForm.DemoNoHook; break; default: f.demoGame = GameId.Metro; break; }

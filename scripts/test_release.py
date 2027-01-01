@@ -23,6 +23,7 @@ class ReleaseContracts(unittest.TestCase):
         self.files = {
             "README.md": b"# UnhobbleX\n[Build](DEVELOPMENT.md#build)\n",
             "DEVELOPMENT.md": b"# Development\n## Build\n",
+            "CONTRIBUTING.md": b"# Contributing\n[Build](DEVELOPMENT.md#build)\n",
             "LICENSE": b"Synthetic license fixture",
             "loader/build.bat": b"",
             "loader/par_overlay_font.LICENSE.txt": b"Synthetic font notice",
@@ -38,14 +39,15 @@ class ReleaseContracts(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
 
-    def test_exactly_two_documents_are_required(self):
+    def test_exactly_three_documents_are_required(self):
         self.assertEqual(set(release.read_manifest(self.files[release.MANIFEST])) & release.PUBLIC_DOCS,
                          release.PUBLIC_DOCS)
         for extra in [b"docs/old.md\n", b"notes.MD\n"]:
             with self.assertRaises(release.ReleaseError):
                 release.read_manifest(self.files[release.MANIFEST] + extra)
-        with self.assertRaises(release.ReleaseError):
-            release.read_manifest(self.files[release.MANIFEST].replace(b"DEVELOPMENT.md\n", b""))
+        for missing in [b"DEVELOPMENT.md\n", b"CONTRIBUTING.md\n"]:
+            with self.assertRaises(release.ReleaseError):
+                release.read_manifest(self.files[release.MANIFEST].replace(missing, b""))
 
     def test_rejects_traversal_absolute_and_ambiguous_names(self):
         for name in ["../private.txt", "/private.txt", "a/../b", "a//b", "./b", "a\\b", "C:/file", "x:stream"]:
@@ -109,7 +111,8 @@ class ReleaseContracts(unittest.TestCase):
         release.validate_doc_links({"README.md": packaged}, {"README.md"})
 
     def test_download_guide_gets_a_title_when_the_readme_opens_with_a_banner(self):
-        guide = (b'<p align="center"><img src="assets/readme/banner.webp" alt="x"></p>\r\n\r\n'
+        guide = (b'<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/banner-dark.webp">'
+                 b'<img src="assets/readme/banner-light.webp" alt="x"></picture></p>\r\n\r\n'
                  b'<p align="center"><img src="a.webp" width="49%"> <img src="b.webp" width="49%"><br><sub>Both.</sub></p>\r\n\r\n'
                  b'Intro.\r\n\r\n## Next\r\n')
         packaged = release.download_guide(guide)
@@ -146,6 +149,15 @@ class ReleaseContracts(unittest.TestCase):
             self.assertEqual(z.read("candidate/README.md"), self.files["README.md"])
         with self.assertRaises(FileExistsError):
             release.archive(archive, self.files, "candidate")
+
+    def test_checksums_have_unix_line_ends(self):
+        folder = self.root / "upload"
+        folder.mkdir()
+        (folder / "b.zip").write_bytes(b"two")
+        (folder / "a.zip").write_bytes(b"one")
+        release.write_checksums(folder)
+        self.assertEqual((folder / "SHA256SUMS.txt").read_bytes(),
+                         (release.digest(b"one") + "  a.zip\n" + release.digest(b"two") + "  b.zip\n").encode())
 
     def test_version_is_safe_and_records_source_identity(self):
         self.assertEqual(release.versions("0.1.0-preview.1", "a" * 64),
@@ -234,26 +246,17 @@ class ReleaseContracts(unittest.TestCase):
         self.assertIn(b"Jolt Physics", both)
         self.assertIn(b"jolt licence text", both)
 
-    @unittest.skipUnless(release.os.name == "nt", "Windows release pipeline")
-    def test_repository_only_files_stay_out_of_the_build_and_source_package(self):
-        name = sorted(release.REPOSITORY_ONLY)[0]
-        (self.root / name).parent.mkdir(parents=True, exist_ok=True)
-        (self.root / name).write_bytes(b"synthetic quick launch")
-        (self.root / release.MANIFEST).write_bytes(self.files[release.MANIFEST] + (name + "\n").encode())
-        with patch.object(release, "load_guard"), patch.object(release, "scan"), \
-                patch.object(release, "run", side_effect=release.ReleaseError("synthetic build failure")):
-            output = self.root / "candidate"
-            with self.assertRaises(release.ReleaseError):
-                release.prepare(self.root, output, "0.1.0-preview")
-        self.assertTrue((output / "source/README.md").is_file())
-        self.assertFalse((output / "source" / name).exists())
-        self.assertFalse((output / "private/build" / name).exists())
+    def test_private_development_files_cannot_be_exported(self):
+        for name in sorted(release.PRIVATE_ONLY):
+            for listed in (name, name.upper()):
+                with self.assertRaisesRegex(release.ReleaseError, "private development files"):
+                    release.read_manifest(self.files[release.MANIFEST] + (listed + "\n").encode())
 
-    def test_repository_only_files_are_exported_but_not_shipped(self):
+    def test_private_development_files_are_not_published_or_required(self):
         root = Path(__file__).resolve().parents[1]
         listed = set(release.read_manifest((root / release.MANIFEST).read_bytes()))
-        self.assertTrue(release.REPOSITORY_ONLY <= listed, "The repository keeps the files the downloads leave out.")
-        self.assertFalse(release.REPOSITORY_ONLY & set(release.scene_files(root)), "The panel's required scene files include a repository-only file.")
+        self.assertFalse(release.PRIVATE_ONLY & listed)
+        self.assertFalse(release.PRIVATE_ONLY & set(release.scene_files(root)), "The panel's required scene files include a private file.")
 
     def test_privacy_failure_stops_without_printing_the_match(self):
         module = release.load_guard(Path(__file__).resolve().parents[1])
@@ -301,6 +304,31 @@ class ReleaseContracts(unittest.TestCase):
         files, origin = release.snapshot(self.root, "HEAD")
         self.assertEqual(files, self.files)
         self.assertEqual(origin["kind"], "commit")
+
+    def test_test_gate_runs_on_the_candidate_binaries(self):
+        (self.root / "tools/test_gate.py").write_text("synthetic gate")
+        build, private = self.root / "private/build", self.root / "private"
+        panel = build / "tools/UnhobbleX/UnhobbleX.exe"
+        with patch.object(release, "run") as run:
+            self.assertEqual(release.test_gate(self.root, build, panel, private, {}), "passed")
+        command, cwd = run.call_args.args[0], run.call_args.args[1]
+        self.assertEqual(command[2], str(self.root / "tools/test_gate.py"))
+        for flag, value in [("--source", build), ("--loader", build / "loader/PhysXLoader.dll"), ("--panel", panel), ("--out", private / "test-gate")]:
+            self.assertEqual(command[command.index(flag) + 1], str(value))
+        self.assertEqual(cwd, self.root)
+
+    def test_a_failed_test_gate_stops_the_release(self):
+        (self.root / "tools/test_gate.py").write_text("synthetic gate")
+        with patch.object(release, "run", side_effect=release.ReleaseError("Step failed: test-gate")):
+            with self.assertRaises(release.ReleaseError):
+                release.test_gate(self.root, self.root / "build", self.root / "panel.exe", self.root, {})
+
+    def test_test_gate_is_skipped_only_when_absent_or_turned_off(self):
+        with patch.object(release, "run") as run:
+            self.assertEqual(release.test_gate(self.root, self.root, self.root / "panel.exe", self.root, {}), "not in this source tree")
+            (self.root / "tools/test_gate.py").write_text("synthetic gate")
+            self.assertEqual(release.test_gate(self.root, self.root, self.root / "panel.exe", self.root, {}, enabled=False), "skipped (--no-test-gate)")
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

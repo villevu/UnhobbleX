@@ -19,7 +19,7 @@ namespace UnhobbleX
 {
     enum PhysMode { Off = 0, Exact = 1, Enhanced = 2, ProMax = 3, Gpu = 4 }
 
-    static class GameId { public const int None = 0, Metro = 1, Borderlands2 = 2, Arkham = 3, MirrorsEdge = 4, Cryostasis = 5, Mafia2 = 6, ArkhamCity = 7; }               // ParCtl.game (loader/par_ctl.h, PC_GAME_*)
+    static class GameId { public const int None = 0, Metro = 1, Borderlands2 = 2, Arkham = 3, MirrorsEdge = 4, Cryostasis = 5, Mafia2 = 6, ArkhamCity = 7, Alice = 8; }               // ParCtl.game (loader/par_ctl.h, PC_GAME_*)
     static class EffectsStatus { public const int Absent = 0, Ready = 1, Active = 2, Failed = 3; }              // ParCtl.effects_status (0xD0): the SDK bridge says what it is doing
 
     // ParCtl.physx_processor (0x13C, loader/par_ctl.h PC_PROC_*): bit 8 known, bits 0-1 what the SDK got (0 CPU, 1 GPU), bits 4-5 the request it was launched with.
@@ -29,6 +29,61 @@ namespace UnhobbleX
         public static bool IsKnown(int value) { return (value & Known) != 0; }
         public static bool OnGpu(int value) { return IsKnown(value) && (value & 3) == Gpu; }
         public static int Request(int value) { return (value >> 4) & 3; }
+    }
+
+    // Who simulates the game's particle effects: ParCtl.ownfx_* (0x158, loader/par_ctl.h), written by the unified core's host for Borderlands 2 and Metro: Last Light.
+    // ours = UnhobbleX's; handed = with PhysX since the mode was left, back when it returns; outside = with PhysX until the game creates them again; always = kinds that
+    // never leave PhysX.  The host only knows the effects created since it was switched on, so no count is never shown as "the game has none".
+    static class OwnFx
+    {
+        public const int Armed = 1, Stopped = 2, Wanted = 4, Active = 8;
+        public const int StepUnified = 4;                   // step chart flag of a step of the unified core (1 parallel, 2 too small, 3 hook off are PhysX's: par_ctl.h PC_FLAG_*)
+        // The newest steps of PhysX's ring (hist: ms, flag) and of the unified core's (own: ms, how many PhysX steps there had been when it landed), oldest first in the
+        // order they happened, at most max.  xTotal: steps ever written, xSize: the ring's length in entries, xN: how many of its newest may be read.  Nothing older
+        // than a step a ring has lost is given: its place among the other ring's steps is unknown.  The loader's ovl_merge_steps (par_overlay.c), which the overlay uses.
+        public static int MergeSteps(byte[] hist, uint histTotal, int histSize, int histN, byte[] own, uint ownTotal, int ownSize, int ownN, int max, out float[] ms, out int[] fl)
+        {
+            int np = hist != null && histSize > 0 && histN > 0 ? histN : 0, nu = own != null && ownSize > 0 && ownN > 0 ? ownN : 0, n = Math.Max(0, Math.Min(np + nu, max)), ip = 0, iu = 0, k;
+            bool lostP = hist != null && histSize > 0 && histTotal != (uint)np, lostU = own != null && ownSize > 0 && ownTotal != (uint)nu;
+            var m = new float[n]; var f = new int[n];
+            for (k = n - 1; k >= 0; k--)
+            {
+                uint p = unchecked(histTotal - 1u - (uint)ip); int uo = iu < nu ? (int)(unchecked(ownTotal - 1u - (uint)iu) % (uint)ownSize) * 8 : -1;
+                if (uo >= 0 && (unchecked((int)(BitConverter.ToUInt32(own, uo + 4) - p)) > 0 || (ip >= np && !lostP))) { m[k] = BitConverter.ToSingle(own, uo); f[k] = StepUnified; iu++; }
+                else if (ip < np && (iu < nu || !lostU)) { int o = (int)(p % (uint)histSize) * 8; m[k] = BitConverter.ToSingle(hist, o); f[k] = BitConverter.ToInt32(hist, o + 4) & 3; ip++; }
+                else break;
+            }
+            int cut = k + 1; n -= cut; ms = new float[n]; fl = new int[n]; Array.Copy(m, cut, ms, 0, n); Array.Copy(f, cut, fl, 0, n);
+            return n;
+        }
+        public enum Tone { Plain, Good, Warn, Bad }
+        static string Count(int effects, int particles) { return effects + (effects == 1 ? " effect, " : " effects, ") + particles + (particles == 1 ? " particle" : " particles"); }
+        // null: nothing to show (a game without the unified core, or a loader from before these fields).  modeOn: UnhobbleX+ or Max is selected.
+        public static string Line(int schema, int state, int ours, int oursParticles, int handed, int handedParticles, int outside, int outsideParticles, int always, int moving, bool modeOn, out Tone tone)
+        {
+            tone = Tone.Plain;
+            if (schema != 1) return null;
+            if ((state & Stopped) != 0) { tone = Tone.Bad; return "Effects: PhysX · the unified core stopped after an error (see physx_loader.log)"; }
+            if ((state & Armed) == 0) return "Effects: PhysX · unified core off";
+            bool wanted = (state & Wanted) != 0;
+            int physx = handed + outside;
+            string tail = (moving > 0 ? " · changing over" : "") + (always > 0 ? " · " + always + " more always use PhysX" : "");
+            if (physx == 0)
+            {
+                if (ours > 0) { tone = moving > 0 ? Tone.Plain : Tone.Good; return "Effects: unified core · " + Count(ours, oursParticles) + tail; }
+                if (!wanted) return "Effects: PhysX · unified core off" + tail;
+                if (!modeOn) return "Effects: PhysX · select UnhobbleX+ to run the unified core" + tail;
+                return "Effects: unified core on, none of its own yet · it runs the effects the game creates from now on" + tail;
+            }
+            string head = ours > 0 ? "Effects: unified core " + Count(ours, oursParticles) + " · PhysX " + Count(physx, handedParticles + outsideParticles)
+                                   : "Effects: PhysX · " + Count(physx, handedParticles + outsideParticles);
+            const string stays = "created in another mode or while the unified core was off: PhysX keeps them until the game creates them again, usually at the next level";
+            string why;
+            if (!wanted) why = "unified core off";
+            else if (outside > 0) { if (modeOn) tone = Tone.Warn; why = (handed > 0 || ours > 0 ? outside + " " : "") + stays; }
+            else why = modeOn ? "returning to the unified core" : "they return to the unified core in UnhobbleX+";
+            return head + " · " + why + tail;
+        }
     }
 
     // Which games can run GPU PhysX on a card with the NVIDIA setting on GPU.  Older cards (RTX 40 and before) run it for every game.  RTX 50 (Blackwell) cards have no 32-bit CUDA, so NVIDIA's
@@ -92,7 +147,7 @@ namespace UnhobbleX
         }
 
         // Availability is a game capability; readiness can change during level travel.
-        public static bool OffersEnhanced(int game, int effectsStatus) { return (game == GameId.Borderlands2 || game == GameId.MirrorsEdge || ((game == GameId.Mafia2 || game == GameId.Metro || game == GameId.Arkham || game == GameId.ArkhamCity || game == GameId.Cryostasis) && (effectsStatus == EffectsStatus.Ready || effectsStatus == EffectsStatus.Active))); }
+        public static bool OffersEnhanced(int game, int effectsStatus) { return (game == GameId.Borderlands2 || game == GameId.MirrorsEdge || ((game == GameId.Mafia2 || game == GameId.Metro || game == GameId.Arkham || game == GameId.ArkhamCity || game == GameId.Cryostasis || game == GameId.Alice) && (effectsStatus == EffectsStatus.Ready || effectsStatus == EffectsStatus.Active))); }
 
         // Games with a Pro Max step above Enhanced (loader/par_ctl.h par_ctl_offers_promax).
         public static bool OffersProMax(int game) { return game == GameId.MirrorsEdge || game == GameId.Borderlands2; }
@@ -135,6 +190,7 @@ namespace UnhobbleX
                 : game == GameId.Mafia2 ? "Optimizes coat cloth and puts settled rubble to sleep until disturbed, freeing up CPU time during shootouts."
                 : game == GameId.Metro ? "Puts settled fluid and debris particles to sleep until disturbed, reducing CPU load in prolonged combat."
                 : game == GameId.Cryostasis ? "Simplifies fluid particle interactions and culls older droplets under heavy load for smoother water effects."
+                : game == GameId.Alice ? "Lifts the game's 30 FPS limit, up to 144 FPS. With \"Experimental: unified physics core\" turned on, it also runs the black goo on UnhobbleX's own fluid simulation, which costs a fraction of PhysX's. Goo motion can look slightly different."
                 : game == GameId.MirrorsEdge ? "Multithreads standard particle and glass collisions. Switch to UnhobbleX Max for extra combat debris and flight."
                 : "Keeps stock particle counts while running a lighter fluid simulation for acid and slag. Under heavy load it lowers fluid detail to keep the frame rate up.";
             return new ModeChoice(PhysMode.Enhanced, "3 · UnhobbleX+", "3 · UnhobbleX+", "Experimental", "UnhobbleX+ (experimental). " + detail);
@@ -223,6 +279,8 @@ namespace UnhobbleX
                             : "UnhobbleX+: threaded CPU PhysX with stock effects and particle budgets. UnhobbleX Max enables extra action effects.")
                         : game == GameId.Cryostasis
                         ? "UnhobbleX+ (experimental): the water leaves out its farthest SPH neighbours. Water motion can differ slightly."
+                        : game == GameId.Alice
+                        ? "UnhobbleX+ (experimental): lifts the game's 30 FPS limit, up to 144 FPS. With the unified physics core on, the black goo also runs on UnhobbleX's own fluid simulation. Petals, sparks and debris stay on PhysX."
                         : game == GameId.Metro
                         ? "UnhobbleX+: settled fluid particles skip repeated mesh collisions, with regular support checks. Moving and disturbed particles resume normal collisions."
                         : game == GameId.Borderlands2 && v.Selected == PhysMode.Enhanced

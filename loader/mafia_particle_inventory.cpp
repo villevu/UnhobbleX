@@ -229,7 +229,7 @@ typedef DWORD (WINAPI *controller_caps_fn)(DWORD, DWORD, XINPUT_CAPABILITIES*);
 static controller_state_fn demo_controller_original;
 static controller_caps_fn demo_controller_caps_original;
 
-enum { ReplayPad = 1, ReplayAim = 2, ReplayFire = 4 };
+enum { ReplayPad = 1, ReplayAim = 2, ReplayFire = 4, ReplayConfirm = 8 };
 // Low bits hold the input, upper bits are the XInput packet number. Publish a
 // coherent state for the game's input poll without touching system input.
 static volatile LONG demo_controller_packet;
@@ -237,16 +237,17 @@ static volatile LONG demo_controller_packet;
 static void demo_controller_set(unsigned buttons)
 {
     unsigned previous = (unsigned)demo_controller_packet;
-    if ((previous & 7) != buttons)
-        InterlockedExchange(&demo_controller_packet, (LONG)(((previous + 8) & ~7u) | buttons));
+    if ((previous & 15) != buttons)
+        InterlockedExchange(&demo_controller_packet, (LONG)(((previous + 16) & ~15u) | buttons));
 }
 
 static DWORD WINAPI demo_controller_state(DWORD index, XINPUT_STATE* state)
 {
     unsigned packet = (unsigned)demo_controller_packet;
     if (!(packet & ReplayPad) || index != 0 || !state) return demo_controller_original(index, state);
-    state->dwPacketNumber = packet >> 3;
+    state->dwPacketNumber = packet >> 4;
     state->Gamepad = {};
+    if (packet & ReplayConfirm) state->Gamepad.wButtons = XINPUT_GAMEPAD_A;
     state->Gamepad.bLeftTrigger = packet & ReplayAim ? 255 : 0;
     state->Gamepad.bRightTrigger = packet & ReplayFire ? 255 : 0;
     return ERROR_SUCCESS;
@@ -258,6 +259,7 @@ static DWORD WINAPI demo_controller_caps(DWORD index, DWORD flags, XINPUT_CAPABI
     *caps = {};
     caps->Type = XINPUT_DEVTYPE_GAMEPAD;
     caps->SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
+    caps->Gamepad.wButtons = XINPUT_GAMEPAD_A;
     caps->Gamepad.bLeftTrigger = caps->Gamepad.bRightTrigger = 255;
     return ERROR_SUCCESS;
 }
@@ -862,6 +864,26 @@ static bool benchmark_menu_ready(unsigned char* exe, void* gui)
         ((activate_fn)(exe + benchmark_build->activate_screen))(gui, NULL, &daemon, &loading, 1, fade);
         return false;
     }
+    // The Public Demo can stop at first-run brightness calibration even with
+    // a Classic profile. Confirm the displayed value once, only on that screen.
+    static DWORD calibrationStart;
+    static bool calibrationDone;
+    if (benchmark_build == &demo_benchmark && !calibrationDone) {
+        if (current.hi == 0x3960EBB2u && current.lo == 0x25F67B0Eu) {
+            if (!calibrationStart) calibrationStart = GetTickCount();
+            DWORD elapsed = GetTickCount() - calibrationStart;
+            if (elapsed < 1500) return false;
+            if (elapsed < 2300 && demo_hook_controller(exe)) {
+                demo_controller_set(ReplayPad | (elapsed >= 1900 && elapsed < 2100 ? ReplayConfirm : 0));
+                return false;
+            }
+        }
+        if (calibrationStart) {
+            demo_controller_set(0);
+            calibrationDone = true;
+            logf_("par/mafia: demo brightness check finished");
+        }
+    }
     if (!same_name(current, main) && !same_name(current, extras)) {
         benchmark_menu_ready_since = 0;
         return false;
@@ -984,6 +1006,7 @@ static void CALLBACK benchmark_timer(HWND window, UINT, UINT_PTR timer, DWORD)
         return;
     }
     if ((LONG)(GetTickCount() - benchmark_deadline) > 90000) {
+        if (benchmark_build == &demo_benchmark) demo_controller_set(0);
         KillTimer(window, timer);
         benchmark_started = true;
         logf_("par/mafia: automatic benchmark cancelled: game/profile/main menu not ready after 90 s");

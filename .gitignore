@@ -1,5 +1,6 @@
 # ---- NVIDIA / game binaries: never commit (not ours to redistribute) ----
 sdk284/
+sdk34/
 **/PhysXCore*.dll
 **/PhysXCooking*.dll
 **/PhysXDevice*.dll
@@ -21,7 +22,9 @@ dist/
 loader/PhysXLoader.dll
 loader/PhysXLoader.dll.*
 loader/par_sound.res
+loader64/DINPUT8.dll
 *.dll.before_*
+minisim/exit_teardown_*.dll
 tools/UnhobbleX/*.png
 
 # ---- run / scratch output ----

@@ -23,7 +23,9 @@ namespace UnhobbleX
         // Every scene records the same window of the game's own clock (a warm-up, then the window), so runs cover the same stretch.
         public static int StandardWarmup=15, StandardWindow=60, MinimumWindow=5;      // (settable so tests can use a short window)
         public const int LoadAllowance=90;
-        public const int FlybyWarmup=15, FlybyWindow=30;
+        // The Mirror's Edge flyby runs 90 s (its full-length copy, tools/me_flyby_full.ps1); its fade to white starts at 87 s, about 92 s after the
+        // first timed frame (2026-12-17 run), so the window ends a few seconds before it.
+        public const int FlybyWarmup=15, FlybyWindow=70;
         // A recorded take opens with a few seconds before the PhysX stage does any work (Borderlands 2's Fridge: the first steps come at 3.3-3.9 s of
         // the replay in every mode, and the game renders 240-290 FPS until then). Those seconds are left out; the replay window is on the
         // game's clock, so the same moment is cut in every mode.
@@ -95,7 +97,7 @@ namespace UnhobbleX
         // A series is one run per mode, recorded back to back (the comparison clips); RequestedMode is off, exact, enhanced or gpu.
         public string SeriesId, RequestedMode, DisplayMode, MetroSsaa;
         // UnhobbleX+ / Max effort the run was locked to (ParCtl.budget_bench), e.g. "fixed 70% cloth effort"; null for other modes or a run from before it existed.
-        public string Budget;
+        public string Budget, FrameRateRequest, FrameRateApplied, VSync;
         // The game's own benchmark score, when its scene reports one (Arkham City: "min=.. avg=.. max=.." from benchmark.log), else null.
         public string GameScore;
         // What the game's PhysX SDK got (ParCtl.physx_processor): "CPU", "GPU", or null when the loader did not say (one from before it could); GpuName: the card the NVIDIA setting named.
@@ -141,6 +143,9 @@ namespace UnhobbleX
             add("Modes seen",Modes);
             add("Threads",ThreadCounts+(LogicalProcessors>0?" of "+LogicalProcessors+" logical":""));
             add("Budget",Budget);
+            add("Frame rate requested",FrameRateRequest);
+            add("Frame rate applied",FrameRateApplied);
+            add("VSync",VSync);
             add("PhysX on",PhysXProcessor==null?null:PhysXProcessor+(GpuName!=null?" ("+GpuName+")":""));
             add("Display",string.IsNullOrEmpty(DisplayMode)?null:SceneLauncher.DisplayName(DisplayMode)+(BackgroundLaunch?" · behind other windows":""));
             add("SSAA",SsaaSummary());
@@ -287,10 +292,20 @@ namespace UnhobbleX
         }
         public bool Connected { get {return block!=null;} }
         public int Pid {get{return block==null?0:block.Pid;}}
+        int previousRate,previousBudget;
+        public void RecordRate(BenchmarkRun run,int word)
+        {
+            if(block.I(Off.RateSchema)==1 && block.I(Off.RateBench)!=word)block.Set(Off.RateBench,word);
+            run.FrameRateApplied=RatePicker.Status(block);
+            int sync=block.I(Off.RateSchema)==1?block.I(Off.RateSync):0;
+            run.VSync=sync==0?"Unknown":sync==1?"Off (DXGI)":sync==10?"D3D9 default":sync==11?"Off (D3D9)":sync==12?"On (D3D9)":"DXGI interval "+(sync-1);
+        }
         public void LockMode()
         {
             if (block.I(Off.BenchmarkModeLock) != 0) throw new InvalidOperationException("This game's mode is already locked by a benchmark.");
             block.Set(Off.BenchmarkModeLock, 1);
+            previousBudget=block.I(Off.BudgetBench);
+            previousRate=block.I(Off.RateBench);
             ownsModeLock = true;
             last = (uint)block.I(Off.FramesTotal);
         }
@@ -313,7 +328,11 @@ namespace UnhobbleX
         public void Detach()
         {
             if (block != null) {
-                try { if (ownsModeLock) block.Set(Off.BenchmarkModeLock, 0); }
+                try { if (ownsModeLock) {
+                    if(block.I(Off.RateSchema)==1)block.Set(Off.RateBench,previousRate);
+                    if(block.I(Off.BudgetSchema)==1)block.Set(Off.BudgetBench,previousBudget);
+                    block.Set(Off.BenchmarkModeLock, 0);
+                } }
                 finally { block.Dispose(); block = null; ownsModeLock = false; }
             }
             haveLast = haveSteps = false;
@@ -729,6 +748,8 @@ namespace UnhobbleX
         // scene, game, seconds, output, launcher hook mode (off / all / enhanced), cleanup receipt, Metro SSAA
         internal static Func<TestScene,GameInfo,int,DataReceivedEventHandler,string,string,string,Process> LauncherOverride = null;
         internal static string ResultsRoot {get{return ResultsRootOverride??DataFolder.In("benchmarks","panel-runs");}}
+        readonly RatePicker frameRate=new RatePicker(true);
+        readonly Label frameRateLabel=new Label {Text="Benchmark frame rate"};
         readonly Panel content=new BufferedContentPanel();
         readonly ResizeLayoutScheduler resizeLayout;
         ControlBoundsBatch layoutBounds;
@@ -757,7 +778,7 @@ namespace UnhobbleX
         readonly LinkLabel setupNote=SetupNotice.Create();bool setupNeeded;
         public event EventHandler BusyChanged;
         public bool IsBusy {get{return worker.IsBusy;}}
-        sealed class Request {public BenchmarkChoice Choice;public GameInfo Game;public int Seconds,Warmup,Window;public string[] Modes;public bool Video,VideoSound,BackgroundLaunch,Auto;public string DisplayMode,MetroSsaa;}
+        sealed class Request {public int Rate;public BenchmarkChoice Choice;public GameInfo Game;public int Seconds,Warmup,Window;public string[] Modes;public bool Video,VideoSound,BackgroundLaunch,Auto;public string DisplayMode,MetroSsaa;}
         public BenchmarksView()
         {
             resizeLayout = new ResizeLayoutScheduler(this, LayoutPage);
@@ -768,7 +789,7 @@ namespace UnhobbleX
             foreach(var c in BenchmarkChoice.Catalog())choices.Items.Add(c);
             history.Columns.Add("Recorded (UTC)",135);history.Columns.Add("Game / scene",205);history.Columns.Add("Average FPS",85);history.Columns.Add("1% low",60);history.Columns.Add("Status",125);
             description.BackColor=Color.White;state.ForeColor=Color.DimGray;review.ForeColor=Color.DimGray;
-            Controls.Add(content);content.Controls.AddRange(new Control[]{title,intro,gpuChip,choices,description,durationLabel,duration,warmupLabel,warmup,modeLabel,modePicker,autoDetect,video,videoSound,setupNote,launch,stop,refresh,state,savedTitle,history,review,chart,folder,deleteRun,deleteAll});
+            Controls.Add(content);content.Controls.AddRange(new Control[]{title,intro,gpuChip,frameRateLabel,frameRate,choices,description,durationLabel,duration,warmupLabel,warmup,modeLabel,modePicker,autoDetect,video,videoSound,setupNote,launch,stop,refresh,state,savedTitle,history,review,chart,folder,deleteRun,deleteAll});
             SceneLauncher.ConfigureDisplay(displayPicker,tips);content.Controls.AddRange(new Control[]{displayLabel,displayPicker});tips.SetToolTip(displayLabel,tips.GetToolTip(displayPicker));
             SceneLauncher.ConfigureMetroSsaa(metroSsaaLabel,metroSsaaPicker,tips);content.Controls.AddRange(new Control[]{metroSsaaLabel,metroSsaaPicker});
             SceneLauncher.ConfigureBackgroundLaunch(backgroundLaunch,tips);content.Controls.Add(backgroundLaunch);
@@ -782,6 +803,7 @@ namespace UnhobbleX
             tips.SetToolTip(duration,"Maximum scene time, including loading. Temporary settings are restored after exit. Some scenes have a minimum run time.");
             tips.SetToolTip(autoDetect,"Starts the recorded stretch when the game's hooked PhysX stage begins sustained work and ends it when that work stops, instead of using a fixed window after the first frame. Needs a loader that reports PhysX steps; otherwise the fixed window is used. The detected span is saved in run.json and capture.json.");
             tips.SetToolTip(warmup,"Wait this many seconds after the first frames before recording. Loading screens and menus shown later are included in the results.");
+            frameRate.SetHelp(tips,"Overrides all modes in this series. Follow mode settings uses this game's saved limits. VSync and unsupported engine caps can still apply.");
             tips.SetToolTip(launch,"Start the scene and save frame timings and a summary. Restarts the game if it is running; temporary settings are restored after exit.");
             tips.SetToolTip(stop,"Stop recording frames and save a partial result. The scene keeps running and restores your settings when it closes.");
             modePicker.DropDown+=FitDropDown;displayPicker.DropDown+=FitDropDown;   // the open list as wide as its longest entry
@@ -817,7 +839,7 @@ namespace UnhobbleX
             historyWorker.RunWorkerCompleted+=delegate(object sender,RunWorkerCompletedEventArgs e){if(closing)return;if(e.Error!=null){state.Text="Could not read records: "+e.Error.Message;return;}history.BeginUpdate();try{history.Items.Clear();foreach(var pair in (List<KeyValuePair<string,BenchmarkRun>>)e.Result){var r=pair.Value;var row=new ListViewItem(new[]{r.StartedUtc,r.Game+" · "+r.Scene+(r.RequestedMode!=null?" · "+ModePlan.Name(r.RequestedMode)+(r.SeriesId!=null?" (series "+(r.SeriesIndex+1)+"/"+r.SeriesCount+")":""):""),Number(r.AverageFps),Number(r.Low1Fps),r.Status});row.Tag=pair;history.Items.Add(row);}if(history.Items.Count>0)history.Items[0].Selected=true;}finally{history.EndUpdate();}UpdateDeleteButtons();ReviewSelection();};
             worker.DoWork+=RecordRun;
             worker.ProgressChanged+=delegate(object sender,ProgressChangedEventArgs e){if(!closing && !stopRequested)state.Text=(string)e.UserState;};
-            worker.RunWorkerCompleted+=delegate(object sender,RunWorkerCompletedEventArgs e){if(closing)return;stop.Enabled=false;choices.Enabled=duration.Enabled=warmup.Enabled=modePicker.Enabled=displayPicker.Enabled=true;backgroundLaunch.Enabled=displayPicker.SelectedIndex!=2;video.Enabled=BenchmarkVideo.Ffmpeg!=null;autoDetect.Enabled=true;state.Text=e.Error==null?(string)e.Result:"Recording failed: "+e.Error.Message;UpdateSelection();LoadHistory();if(BusyChanged!=null)BusyChanged(this,EventArgs.Empty);};
+            worker.RunWorkerCompleted+=delegate(object sender,RunWorkerCompletedEventArgs e){if(closing)return;stop.Enabled=false;choices.Enabled=duration.Enabled=warmup.Enabled=modePicker.Enabled=frameRate.Enabled=displayPicker.Enabled=true;backgroundLaunch.Enabled=displayPicker.SelectedIndex!=2;video.Enabled=BenchmarkVideo.Ffmpeg!=null;autoDetect.Enabled=true;state.Text=e.Error==null?(string)e.Result:"Recording failed: "+e.Error.Message;UpdateSelection();LoadHistory();if(BusyChanged!=null)BusyChanged(this,EventArgs.Empty);};
             GameListDrawing.Use(choices);
             choices.HorizontalExtent=GameListDrawing.Width(choices,choices.Items.Cast<object>().Select(i=>i.ToString()));
             choices.DrawItem+=delegate(object sender,DrawItemEventArgs e){if(e.Index>=0){var c=(BenchmarkChoice)choices.Items[e.Index];GameListDrawing.Draw(choices,e,c.ToString(),Missing(c));}};
@@ -826,9 +848,9 @@ namespace UnhobbleX
         static string Number(double d){return d>0?d.ToString("0.0",CultureInfo.CurrentCulture):"—";}
         // Game discovery has run and did not find this game. Before its first result nothing is marked, so the list does not flash grey on opening.
         bool scanned;
-        bool Missing(BenchmarkChoice c){return scanned && !found.Any(g=>g.Def.AppId==c.AppId && !string.IsNullOrEmpty(g.Dir));}
+        bool Missing(BenchmarkChoice c){return scanned && !found.Any(g=>Installer.IsSceneGame(g.Def,c.AppId,c.Scene.Game) && !string.IsNullOrEmpty(g.Dir));}
         BenchmarkChoice Selected {get{return choices.SelectedItem as BenchmarkChoice;}}
-        GameInfo Installed {get{return Selected==null?null:found.FirstOrDefault(g=>g.Def.AppId==Selected.AppId && !string.IsNullOrEmpty(g.Dir));}}
+        GameInfo Installed {get{return Selected==null?null:found.FirstOrDefault(g=>Installer.IsSceneGame(g.Def,Selected.AppId,Selected.Scene.Game) && !string.IsNullOrEmpty(g.Dir));}}
         public void RefreshData(){if(closing)return;if(!discovery.IsBusy)GameDiscovery.Start(discovery,false);LoadHistory();UpdateSelection();}
         void LoadHistory(){if(!historyWorker.IsBusy)GameDiscovery.Start(historyWorker,null);}
         public void RefreshState(){UpdateSelection();}
@@ -866,8 +888,8 @@ namespace UnhobbleX
                 c.TakeDescription+
                 "\n"+location+(gpu?"\n\n"+GpuNotice.Benchmarks:"");
             if(c.Flyby)description.Text=c.GameName+" · "+c.Name+"\n"+c.Scene.Description+"\nRecords "+BenchmarkChoice.FlybyWindow+" seconds after a "+BenchmarkChoice.FlybyWarmup+"-second warm-up from the first timed frame.\n"+location;
-            bool meQuick=c.Scene.Game!="ME" || SceneLauncher.HasMeQuickLaunch;
-            if(!meQuick)description.Text+=c.Flyby?"\n\n"+SceneLauncher.MeQuickLaunchNote:"\nStarts at the game's main menu: load this checkpoint from Chapters yourself. The optional quick launch starts it directly (README, Extras).";
+            bool meQuick=c.Scene.Game!="ME" || SceneLauncher.CanStartMirrorScene;
+            if(!meQuick)description.Text+=c.Flyby?"\n\n"+SceneLauncher.MeQuickLaunchNote:"\nStarts at the game's main menu: load this checkpoint from Chapters yourself.";
             launch.Enabled=!IsBusy && game!=null && (LaunchAllowed==null || LaunchAllowed()) && (meQuick || !c.Flyby);
             setupNeeded=SetupNotice.Needed(game);if(setupNeeded)SetupNotice.Update(setupNote,SetupNotice.Text(c.GameName,c.Manual?"this checkpoint run":"this benchmark"));
             if(setupNote.Visible!=setupNeeded)setupNote.Visible=setupNeeded;
@@ -882,13 +904,13 @@ namespace UnhobbleX
             try{Installer.Inspect(game);}catch(Exception ex){state.Text="Could not check this game: "+ex.Message;return;}
             if(game.Running && MessageBox.Show("Restart "+choice.GameName+" for this benchmark? Unsaved gameplay will be lost.","Run benchmark",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
             var plan=(ModePlan)modePicker.SelectedItem??ModePlan.For(choice.Scene,gpu,false)[0];
-            stopRequested=false;activeFolder=null;choices.Enabled=duration.Enabled=warmup.Enabled=modePicker.Enabled=displayPicker.Enabled=backgroundLaunch.Enabled=video.Enabled=autoDetect.Enabled=false;stop.Enabled=true;
+            stopRequested=false;activeFolder=null;choices.Enabled=duration.Enabled=warmup.Enabled=modePicker.Enabled=frameRate.Enabled=displayPicker.Enabled=backgroundLaunch.Enabled=video.Enabled=autoDetect.Enabled=false;stop.Enabled=true;
             bool auto=autoDetect.Checked && choice.Take==null && !choice.Flyby;
             int warmupSeconds=choice.Flyby?BenchmarkChoice.FlybyWarmup:choice.Take==null?(int)warmup.Value:0;
             int windowSeconds=choice.Flyby?BenchmarkChoice.FlybyWindow:choice.Take==null?(int)duration.Value:0;
             int sceneSeconds=auto?choice.AutoLimitFor(warmupSeconds,windowSeconds):choice.LimitFor(warmupSeconds,choice.Take==null?windowSeconds:(int)Math.Ceiling(choice.Take.Duration)+5);
             string metroSsaa=SceneLauncher.SupportsMetroSsaa(choice.Scene)?(string)metroSsaaPicker.SelectedItem:null;
-            state.Text="Preparing benchmark…";GameDiscovery.Start(worker,new Request {Choice=choice,Game=game,Seconds=sceneSeconds,Warmup=warmupSeconds,Window=windowSeconds,Modes=plan.Modes,DisplayMode=SceneLauncher.DisplayModes[displayPicker.SelectedIndex],MetroSsaa=metroSsaa,BackgroundLaunch=backgroundLaunch.Checked && displayPicker.SelectedIndex!=2,Video=video.Checked && BenchmarkVideo.Ffmpeg!=null,VideoSound=videoSound.Checked,Auto=auto});UpdateSelection();if(BusyChanged!=null)BusyChanged(this,EventArgs.Empty);
+            state.Text="Preparing benchmark…";GameDiscovery.Start(worker,new Request {Rate=frameRate.BenchmarkWord,Choice=choice,Game=game,Seconds=sceneSeconds,Warmup=warmupSeconds,Window=windowSeconds,Modes=plan.Modes,DisplayMode=SceneLauncher.DisplayModes[displayPicker.SelectedIndex],MetroSsaa=metroSsaa,BackgroundLaunch=backgroundLaunch.Checked && displayPicker.SelectedIndex!=2,Video=video.Checked && BenchmarkVideo.Ffmpeg!=null,VideoSound=videoSound.Checked,Auto=auto});UpdateSelection();if(BusyChanged!=null)BusyChanged(this,EventArgs.Empty);
         }
         static Block FindBlock(GameInfo game,DateTime started,HashSet<int> before)
         {
@@ -898,7 +920,7 @@ namespace UnhobbleX
                 // A game Steam relaunched can refuse every handle to itself (Metro 2033): then the control block's loader folder must be the game's.
                 try{if(p.StartTime.ToUniversalTime()<started.AddSeconds(-2) || !string.Equals(Path.GetFullPath(p.MainModule.FileName),Path.GetFullPath(Path.Combine(game.Dir,exe)),StringComparison.OrdinalIgnoreCase))continue;}catch(Win32Exception){checkedProcess=false;}
                 var b=Block.TryOpen(p.Id,exe);if(b==null)continue;
-                if(checkedProcess || string.Equals(Path.GetFullPath(b.Dir()).TrimEnd('\\'),Path.GetFullPath(game.Dir).TrimEnd('\\'),StringComparison.OrdinalIgnoreCase))return b;
+                if(checkedProcess || string.Equals(Path.GetFullPath(b.Dir()).TrimEnd('\\'),Path.GetFullPath(game.LoaderDir).TrimEnd('\\'),StringComparison.OrdinalIgnoreCase))return b;
                 b.Dispose();
             }catch{}}
             return null;
@@ -914,7 +936,10 @@ namespace UnhobbleX
         // between modes, so each run is trimmed to the shortest scored length (seconds from its first scored frame) and its numbers recomputed.
         static void MatchSeriesLength(List<BenchmarkRun> runs)
         {
-            var set=runs.Where(r=>r.Detected && r.Frames>0).ToList();
+            // The first timed frame and the first sustained physics step are
+            // different anchors. Never trim only the detected subset.
+            if(runs.Any(r=>!r.Detected || r.Frames<=0))return;
+            var set=runs;
             if(set.Count<2)return;
             var data=new Dictionary<BenchmarkRun,List<BenchmarkFrame>>();double shortest=double.MaxValue;
             foreach(var r in set){
@@ -973,6 +998,7 @@ namespace UnhobbleX
             var run=new BenchmarkRun {Id=started.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N").Substring(0,8),StartedUtc=started.ToString("u"),Game=q.Choice.GameName,SceneId=q.Choice.ResultSceneId,Scene=q.Choice.Name,Directory=q.Game.Dir,Manual=q.Choice.Manual,WarmupSeconds=q.Warmup,SegmentSeconds=q.Window,AutoDetect=q.Auto && q.Choice.Take==null,PanelVersion=typeof(BenchmarksView).Assembly.ManifestModule.ModuleVersionId.ToString(),Status="No frame data",Note="Captured from "+q.Warmup+" to "+(q.Warmup+q.Window)+" seconds after the first timed frame (game clock)."+" Older loaders sample detailed mode and thread count at each poll."};
             if(q.Choice.Take!=null)run.Note="Frame timing covers the recorded "+q.Choice.Name+" replay.";
             run.MaximumSceneSeconds=q.Seconds;run.LogicalProcessors=Environment.ProcessorCount;run.RequestedMode=mode;
+            run.FrameRateRequest=RatePicker.Describe(q.Rate==8192?8192:q.Rate&1023);
             run.DisplayMode=q.DisplayMode??"window1080";
             run.MetroSsaa=q.MetroSsaa;
             run.BackgroundLaunch=q.BackgroundLaunch;
@@ -988,7 +1014,7 @@ namespace UnhobbleX
                     Installer.Inspect(q.Game);
                     DataReceivedEventHandler output=delegate(object s,DataReceivedEventArgs line){if(line.Data==null){Interlocked.Increment(ref closedStreams);return;}lock(gate){log.AppendLine(line.Data);if(log.Length>24000)log.Remove(0,12000);}};
                     string hook=ModePlan.HookMode(mode);
-                    runner=LauncherOverride!=null?LauncherOverride(q.Choice.Scene,q.Game,q.Seconds,output,hook,receipt,q.MetroSsaa):SceneLauncher.Start(q.Choice.Scene,q.Game,q.Seconds,output,hook,0,null,receipt,q.DisplayMode??"window1080",q.BackgroundLaunch,q.Choice.Take==null?null:q.Choice.Take.Resource,metroSsaa:q.MetroSsaa);
+                    runner=LauncherOverride!=null?LauncherOverride(q.Choice.Scene,q.Game,q.Seconds,output,hook,receipt,q.MetroSsaa):SceneLauncher.Start(q.Choice.Scene,q.Game,q.Seconds,output,hook,0,null,receipt,q.DisplayMode??"window1080",q.BackgroundLaunch,q.Choice.Take==null?null:q.Choice.Take.Resource,metroSsaa:q.MetroSsaa,frameBenchmark:q.Rate);
                     DateTime nextFind=DateTime.MinValue,nextReport=DateTime.MinValue;
                     // The built-in BL2 benchmark, Arkham City and Cryostasis start in UnhobbleX. Request UnhobbleX+ once the bridge is ready.
                     int lateEnhancedGame=mode!="enhanced"?0:q.Choice.Scene.Kind=="BL2Benchmark"?GameId.Borderlands2:
@@ -1014,7 +1040,7 @@ namespace UnhobbleX
                                 }
                                 if(recorder!=null)recorder.Poll(capture.Pid);
                             }
-                            if(capture.Connected){string budget=capture.LockBudget(FixedBudget,q.Choice.Scene.Game=="BL2");if(budget!=null && mode=="enhanced" && q.Choice.Scene.Game!="Cryo")run.Budget=budget;}
+                            if(capture.Connected){capture.RecordRate(run,q.Rate);string budget=capture.LockBudget(FixedBudget,q.Choice.Scene.Game=="BL2");if(budget!=null && mode=="enhanced" && q.Choice.Scene.Game!="Cryo")run.Budget=budget;}
                             if(lateEnhanced && !enhancedRequested)enhancedRequested=capture.RequestEnhanced(lateEnhancedGame);
                             if(!capture.SegmentComplete || capture.KeepTimeline || capture.Auto)capture.Read();
                         }catch(Exception ex){captureFailed=true;error="Frame capture stopped: "+ex.Message;}
@@ -1072,6 +1098,7 @@ namespace UnhobbleX
                         // fixed window does (the Cryostasis demo's clock counts frames; Metro 2033 on the GPU, where auto-detect falls back to the fixed
                         // window). Only the launcher's sign that it finished counts: a crash, a forced close or the scene time limit still fails the run.
                         string text;lock(gate)text=log.ToString();
+                        if(q.Choice.Flyby && text.Contains("Full-length flyby unavailable"))run.Note+="\nThe flyby ran at the game's own 54-second length: this copy of Mirror's Edge has a level file the full-length flyby is not made from.";
                         if(q.Choice.Scene.Game=="Cryo" && text.Contains("The demo exited (code 0)."))run.Note+="\nThe demo finished its scripted sequence before the end of the "+run.SegmentSeconds+" s window; the run covers everything up to that point.";
                         else if(BuiltInBenchmarkFinished(q.Choice.Scene.Id,text))run.Note+="\n"+BenchmarkFinishedNote(run.SegmentSeconds);
                         else if(error==null)error=ShortRunError;
@@ -1152,6 +1179,16 @@ namespace UnhobbleX
             reviewPending=true;
             BeginInvoke((MethodInvoker)delegate {reviewPending=false;ReviewSelection();});
         }
+        internal static bool SameWindow(BenchmarkRun a, BenchmarkRun b)
+        {
+            if(a.Detected!=b.Detected || a.ScoreRev!=b.ScoreRev || a.WarmupSeconds!=b.WarmupSeconds ||
+               a.SegmentSeconds!=b.SegmentSeconds || a.Game!=b.Game || a.SceneId!=b.SceneId)return false;
+            if(a.StoppedEarly || b.StoppedEarly || a.Frames<=0 || b.Frames<=0 ||
+               a.Status!="Recorded" || b.Status!="Recorded")return false;
+            // Accept at most the boundary frame at either end of the cut.
+            return Math.Abs(a.Seconds-b.Seconds)*1000 <= Math.Max(1,a.WorstMs+b.WorstMs);
+        }
+
         // The selected run's series side by side, in recording order: "Series: Original PhysX 76.0 / 13.0 · ... (average / 1% low FPS)".  Null outside a series.
         string SeriesComparison(BenchmarkRun run)
         {
@@ -1160,6 +1197,8 @@ namespace UnhobbleX
             foreach(ListViewItem item in history.Items){
                 var other=((KeyValuePair<string,BenchmarkRun>)item.Tag).Value;
                 if(other.SeriesId!=run.SeriesId || parts.ContainsKey(other.SeriesIndex))continue;
+                if(!SameWindow(run,other))
+                    return "Series comparison unavailable. The runs used different recording windows or a run was incomplete.";
                 parts[other.SeriesIndex]=ModePlan.Name(other.RequestedMode)+" "+(other.Frames>0?Number(other.AverageFps)+" / "+Number(other.Low1Fps):"no data")+(other.Status=="Recorded"?"":" ("+other.Status.ToLowerInvariant()+")");
             }
             return parts.Count<2?null:"Series: "+string.Join(" · ",parts.Values)+"  (average / 1% low FPS)";
@@ -1247,7 +1286,9 @@ namespace UnhobbleX
                 if(spare>0 && choiceRoom>0){choiceExtra=Math.Min(choiceRoom,slack+spare/2);y=Arrange(choiceExtra,0,out choiceRoom,out slack,out hw);spare=viewH-y;}
                 if(spare>0)y=Arrange(choiceExtra,spare,out choiceRoom,out slack,out hw);
                 int w=Math.Max(270,(int)(PanelLayout.ContentWidth(this)/scale)-24);
-                layoutBounds.Set(content,0,AutoScrollPosition.Y,P(w+24),P(y));layoutBounds.Apply();
+                // A focused picker can scroll the old, wider content sideways while shrinking.
+                // Preserve the scroll origin until WinForms recomputes the new viewport.
+                layoutBounds.Set(content,AutoScrollPosition.X,AutoScrollPosition.Y,P(w+24),P(y));layoutBounds.Apply();
                 if(AutoScrollMinSize.Height!=P(y))AutoScrollMinSize=new Size(0,P(y));
                 StretchSceneColumn(P(hw));
             }finally{layoutBounds=null;content.ResumeLayout(false);ResumeLayout(false);PerformLayout();layingOut=false;}
@@ -1288,6 +1329,8 @@ namespace UnhobbleX
             }
             if(sw<360){Place(modeLabel,sx,sy,sw,22);sy+=22;Place(modePicker,sx,sy,sw,24);sy+=30;}
             else{int mw=Math.Min(360,sw-90);Place(modeLabel,sx,sy,sw-mw-6,24);Place(modePicker,sx+sw-mw,sy,mw,24);sy+=30;}
+            Place(frameRateLabel,sx,sy,sw,22);sy+=24;
+            Place(frameRate,sx,sy,sw,28);sy+=34;
             Place(displayLabel,sx,sy,sw,22);sy+=24;Place(displayPicker,sx,sy,sw,28);sy+=36;
             if(Selected!=null && SceneLauncher.SupportsMetroSsaa(Selected.Scene)){
                 Place(metroSsaaLabel,sx,sy+4,56,22);Place(metroSsaaPicker,sx+58,sy,112,28);sy+=34;

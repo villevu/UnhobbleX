@@ -445,6 +445,9 @@ static int pair(Img* im, int px, int x, int base, const char* label, const char*
 
 static unsigned mix(unsigned a, unsigned b, unsigned wb);
 
+// Physics time per frame as the card counts it: PhysX's hooked stages, plus the unified core's time on the game's thread once the card names who runs the effects.
+static double physics_ms(const OvlInfo* in) { return in->fx_who && in->fx_ms >= 0.0 ? (in->physx_ms >= 0.0 ? in->physx_ms : 0.0) + in->fx_ms : in->physx_ms; }
+
 int ovl_level(const OvlInfo* in) { return in->gpu ? 4 : !in->hook_ok ? -1 :!in->enabled ? 0 : in->promax ? 3 : in->enhanced ? 2 : 1; }
 
 int ovl_render_simple(unsigned* px, int capacity_px, const OvlInfo* in, float scale, int* ow, int* oh)
@@ -515,13 +518,16 @@ int ovl_render_simple(unsigned* px, int capacity_px, const OvlInfo* in, float sc
     } else
     {   // row C: the share of every frame the physics takes, the busiest logical processor (one thread flat out shows there), the CPU threads physics runs on
         char ps[16], ts[16], gs[16]; int xl = U(14), px = U(12), base = U(77), gap, x;
-        double share = in->hook_ok && in->physx_ms >= 0.0 && st->valid && st->frame_ms > 0.0 ? in->physx_ms / st->frame_ms : -1.0;
+        double phys = physics_ms(in);                                                                       // with the unified core: its time on the game's thread counts too
+        double share = in->hook_ok && phys >= 0.0 && st->valid && st->frame_ms > 0.0 ? phys / st->frame_ms : -1.0;
+        const char* who = in->fx_who == OVL_FX_UNIFIED ? "UNIFIED " : OVL_ENGINE_NAME " ";                   // who simulates the particle effects
         if (share >= 0.0) snprintf(ps, sizeof(ps), "%d%%", (int)((share > 1.0 ? 1.0 : share) * 100.0 + 0.5)); else snprintf(ps, sizeof(ps), "--");
         if (in->cpu_top >= 0.0) snprintf(ts, sizeof(ts), "%d%%", (int)((in->cpu_top > 1.0 ? 1.0 : in->cpu_top) * 100.0 + 0.5)); else snprintf(ts, sizeof(ts), "--");
         if (in->hook_ok) { thr = in->enabled ? (in->threads > 2 ? in->threads : 2) : 1; snprintf(gs, sizeof(gs), "%d", thr); } else snprintf(gs, sizeof(gs), "--");
-        while (px > 7 && text_w(px, OVL_ENGINE_NAME " 100%  TOP CORE 100%  THREADS 128") > W - xl - U(10)) --px;   // the widest the row can get decides its size, so it never jumps
+        while (px > 7 && text_w(px, in->fx_who ? "UNIFIED 100%  TOP CORE 100%  THREADS 128" : OVL_ENGINE_NAME " 100%  TOP CORE 100%  THREADS 128") > W - xl - U(10)) --px;   // the widest the row can get decides its size, so it never jumps
         gap = 2 * adv_of(px);
-        x = pair(&im, px, xl, base, OVL_ENGINE_NAME " ", ps, share >= 0.5 ? C_AMBER : C_BRIGHT);                       // amber: physics takes half of every frame or more
+        x = draw_text(&im, 0, px, xl, base, who, in->fx_who == OVL_FX_PHYSX ? C_AMBER : C_TEXT);             // amber name: effects are with PhysX although the unified core is on
+        x = draw_text(&im, 1, px, x, base, ps, share >= 0.5 ? C_AMBER : C_BRIGHT);                         // amber: physics takes half of every frame or more
         x = pair(&im, px, x + gap, base, "TOP CORE ", ts, in->cpu_top >= 0.9 ? C_AMBER : C_BRIGHT);        // amber: a thread at its limit
         pair(&im, px, x + gap, base, "THREADS ", gs, C_BRIGHT);
     }
@@ -589,6 +595,22 @@ static void add_keys(LineSink* s, const OvlPopup* p)
 #undef K
 }
 
+// Who simulates the particle effects, while the unified core is installed (UnhobbleX+ and Max): always one line, so the popup keeps its height as effects change hands.
+static int fx_active(const OvlPopup* p) { return (p->fx_state & (OVL_FXS_ARMED | OVL_FXS_WANTED | OVL_FXS_STOPPED)) == (OVL_FXS_ARMED | OVL_FXS_WANTED); }
+static void add_fx(LineSink* s, const OvlPopup* p)
+{
+    if (!(p->fx_state & OVL_FXS_ARMED)) return;
+    if (p->fx_state & OVL_FXS_STOPPED) add_line(s, OVL_LINE_WARN, "EFFECTS: PHYSX (UNIFIED CORE STOPPED)");
+    else if (!(p->fx_state & OVL_FXS_WANTED)) add_line(s, OVL_LINE_FEATURE, "EFFECTS: PHYSX (UNIFIED CORE OFF)");
+    else if (!p->fx_physx_n) {
+        if (p->fx_ours_n) add_line(s, OVL_LINE_FEATURE, "EFFECTS: UNIFIED CORE, %u PARTICLES", p->fx_ours > 999999u ? 999999u : p->fx_ours);
+        else add_line(s, OVL_LINE_FEATURE, "EFFECTS: UNIFIED CORE, NONE YET");
+    }
+    else if (p->fx_ours_n) add_line(s, OVL_LINE_WARN, "EFFECTS: UNIFIED %u + PHYSX %u", p->fx_ours > 999999u ? 999999u : p->fx_ours, p->fx_physx > 999999u ? 999999u : p->fx_physx);
+    else if (p->fx_kept) add_line(s, OVL_LINE_WARN, "EFFECTS: PHYSX %u, UNTIL NEXT LEVEL", p->fx_physx > 999999u ? 999999u : p->fx_physx);
+    else add_line(s, OVL_LINE_FEATURE, "EFFECTS: RETURNING TO THE UNIFIED CORE");
+}
+
 static void add_bl2_budget(LineSink* s, const OvlPopup* p, int fps)
 {
     if (p->budget_bench) add_line(s, OVL_LINE_FEATURE, "MAXIMUM PARTICLES (BENCHMARK)");
@@ -620,6 +642,7 @@ int ovl_popup_lines(const OvlPopup* p, OvlLine* out, int max)
     case 2:
         switch (p->game) {
         case OVL_GAME_BL2:
+            add_fx(&s, p);
             add_line(&s, OVL_LINE_FEATURE, "ORIGINAL PARTICLE BUDGETS");
             add_line(&s, OVL_LINE_FEATURE, "OPTIMIZED GOO WITH COHESION");
             if (p->adaptive == 1 && !p->budget_bench) add_line(&s, OVL_LINE_FEATURE, "ADAPTIVE DETAIL, %d FPS TARGET", fps);
@@ -636,6 +659,13 @@ int ovl_popup_lines(const OvlPopup* p, OvlLine* out, int max)
             add_line(&s, OVL_LINE_FEATURE, "NEW + DISTURBED DEBRIS STAYS NATIVE");
             break;
         case OVL_GAME_METRO:
+            if (fx_active(p)) {                                                 // the unified core simulates the effects; the lines below hold for what PhysX still runs
+                add_line(&s, OVL_LINE_FEATURE, "EXPERIMENTAL UNIFIED PHYSICS CORE");
+                add_fx(&s, p);
+                add_line(&s, OVL_LINE_FEATURE, "ON PHYSX: SETTLED FLUID SKIPS MESHES");
+                break;
+            }
+            add_fx(&s, p);
             add_line(&s, OVL_LINE_FEATURE, "SETTLED FLUID SKIPS MESH COLLISIONS");
             add_line(&s, OVL_LINE_FEATURE, "MOVING + NEW PARTICLES STAY NATIVE");
             add_line(&s, OVL_LINE_FEATURE, "PERIODIC SUPPORT CHECKS");
@@ -660,6 +690,7 @@ int ovl_popup_lines(const OvlPopup* p, OvlLine* out, int max)
         break;
     case 3:
         if (p->game == OVL_GAME_BL2) {
+            add_fx(&s, p);
             add_line(&s, OVL_LINE_FEATURE, "ALL UNHOBBLEX+ EFFECTS");
             add_bl2_budget(&s, p, fps);
             add_line(&s, OVL_LINE_FEATURE, "UNLIMITED AMMO + GRENADES");
@@ -754,9 +785,9 @@ int ovl_render_popup(unsigned* px, int capacity_px, const OvlPopup* p, float sca
             y += U(POP_RULE_H); ruled = 1;
         }
         base = y + (U(POP_LINE_H) + cap_of(pxL)) / 2;
-        if (lines[i].kind == OVL_LINE_FEATURE) {
-            fill_rect(&im, U(14), base - cap_of(pxL) / 2 - U(1.5f), U(3), U(3), col);
-            draw_text(&im, 0, pxL, U(22), base, lines[i].text, C_BRIGHT);
+        if (lines[i].kind == OVL_LINE_FEATURE || lines[i].kind == OVL_LINE_WARN) {
+            fill_rect(&im, U(14), base - cap_of(pxL) / 2 - U(1.5f), U(3), U(3), lines[i].kind == OVL_LINE_WARN ? C_AMBER : col);
+            draw_text(&im, 0, pxL, U(22), base, lines[i].text, lines[i].kind == OVL_LINE_WARN ? C_AMBER : C_BRIGHT);
         } else draw_text(&im, 0, pxL, U(14), base, lines[i].text, lines[i].kind == OVL_LINE_KEY ? key_col : C_TEXT);
         y += U(POP_LINE_H);
     }
@@ -950,23 +981,24 @@ static void render_strip(Img* im, const OvlFull* f, float sc, int top)
     if (f->in.gpu) { render_strip_gpu(im, f, sc, top); return; }
 #define U(v) ((int)((v) * sc + 0.5f))
     const OvlHaul* h = f->haul; int xl = U(14), xr = im->w - U(10), pxC; float u = sc, gy = (float)(top + U(56)), s = 0.55f * sc; char cap[64];
-    int moving = h && h->primed, phys = moving && f->load_ms > 0.0 && f->in.physx_ms >= 0.0;
+    double pms = physics_ms(&f->in);                                               // (the unified core's time counts, as in the card's third row)
+    int moving = h && h->primed, phys = moving && f->load_ms > 0.0 && pms >= 0.0;
     // the pace (stride, ground) is the frame rate; the strain (lean, colour) is the physics share of the frame, as in the panel
     double t = moving ? h->effort : 0.0, st = phys ? h->strain : 0.0, sp = 1.25 - 1.1 * t, stride = fmin(1.2, 0.35 + 0.65 * sp), lean = 0.12 + 0.50 * st;
     double anch = moving ? t * fmax(0.0, fmin(1.0, 1.0 - h->share / 0.35)) : 0.0;  // slowness the physics cannot explain (as the panel's game-logic load)
-    unsigned col = moving && f->load_ms >= 0 && f->in.physx_ms >= 0 ? effort_tint(st) : 0x96AACDu;     // (still measuring: no colour says how hard it is yet)
-    int n = moving ? (int)(h->team + 0.5) : 1, cls = phys ? h->cls : 0, threads = f->threads < 1 ? 1 : f->threads, pulling;
-    int wk = f->workers <= 0 || f->workers > threads ? threads : f->workers;      // the threads that took part
+    unsigned col = moving && f->load_ms >= 0 && pms >= 0 ? effort_tint(st) : 0x96AACDu;     // (still measuring: no colour says how hard it is yet)
+    int n = moving ? (int)(h->team + 0.5) : 1, cls = phys ? h->cls : 0, threads = f->threads < 1 ? 1 : f->threads;
     float gap = 13 * u, span, rear, lead, xmin, xmax; Pt hands[12], attach, prev;
     // caption: who carries what on the left, and a measured fact on the right: in Original PhysX the share of the frame the physics takes, with UnhobbleX nothing
     // (no speed-up figure), or that the steps are too small to split (the one-thread work over the time it takes now under 1.3).  (The picture's pace is the frame
     // rate; the words only say what the physics numbers say.)
     {
-        char fact[32]; unsigned fcol = C_BRIGHT, capcol = col; double share = f->in.st.valid && f->in.st.frame_ms > 0.0 && f->in.physx_ms >= 0.0 ? f->in.physx_ms / f->in.st.frame_ms : -1.0;
-        double speed = f->in.physx_ms > 0.0 && f->load_ms > 0.0 ? f->load_ms / f->in.physx_ms : 1.0; int pct = share < 0.0 ? 0 : (int)((share > 1.0 ? 1.0 : share) * 100.0 + 0.5);
+        char fact[32]; unsigned fcol = C_BRIGHT, capcol = col; double share = f->in.st.valid && f->in.st.frame_ms > 0.0 && pms >= 0.0 ? pms / f->in.st.frame_ms : -1.0;
+        // (the unified core reports its steps' own time, not what one thread would need: with it in play there is no speed-up to judge, so no "too small" verdict)
+        double speed = f->in.fx_who ? 2.0 : f->in.physx_ms > 0.0 && f->load_ms > 0.0 ? f->load_ms / f->in.physx_ms : 1.0; int pct = share < 0.0 ? 0 : (int)((share > 1.0 ? 1.0 : share) * 100.0 + 0.5);
         fact[0] = 0;
         if (!moving) snprintf(cap, sizeof(cap), "WAITING FOR FRAMES");
-        else if (f->load_ms < 0 || f->in.physx_ms < 0) snprintf(cap, sizeof(cap), "MEASURING PHYSICS...");
+        else if (f->load_ms < 0 || pms < 0) snprintf(cap, sizeof(cap), "MEASURING PHYSICS...");
         else if (!phys) snprintf(cap, sizeof(cap), "NO PHYSICS TO HAUL RIGHT NOW");
         else if (anch > 0.25) { snprintf(cap, sizeof(cap), "PHYSICS IS FINE"); snprintf(fact, sizeof(fact), "THE GAME IS THE SLOW PART"); capcol = effort_tint(t); }
         else if (threads == 1) {                                               // Original PhysX (or a hook that runs one thread): the share of every frame
@@ -976,8 +1008,7 @@ static void render_strip(Img* im, const OvlFull* f, float sc, int top)
         } else if (speed < 1.3) {                                              // the threads are there, but the steps are too small to be worth splitting
             snprintf(cap, sizeof(cap), "%d THREADS ON %s", threads, k_cargo[cls]);
             snprintf(fact, sizeof(fact), "TOO SMALL TO SPLIT");
-        } else if (wk < threads) snprintf(cap, sizeof(cap), "%d OF %d THREADS SHARE %s", wk, threads, k_cargo[cls]);
-        else snprintf(cap, sizeof(cap), "%d THREADS SHARE %s", threads, k_cargo[cls]);
+        } else snprintf(cap, sizeof(cap), "%d THREADS SHARE %s", threads, k_cargo[cls]);
         {
             char whole[96]; snprintf(whole, sizeof(whole), "%s  %s", cap, fact);
             pxC = fit_px(U(9), xr - xl, whole);
@@ -1002,12 +1033,8 @@ static void render_strip(Img* im, const OvlFull* f, float sc, int top)
     rear = lead - (n - 1) * gap;
     cart(im, cls, rear - 62 * u, gy, u);
     attach.x = rear - 12 * u; attach.y = gy - 7 * u; prev = attach;
-    // the front `pulling` stickmen are the threads that took part (the same share of the drawn team as of the threads); the others walk upright, holding the rope
-    pulling = (int)((double)n * wk / threads + 0.5); if (pulling < 1) pulling = 1;
-    for (int i = 0; i < n; ++i) {
-        int pulls = i >= n - pulling;
-        hands[i] = puller(im, rear + i * gap, gy, s, pulls ? col : 0x96AACDu, C_BG, (moving ? h->phase : 0.0) + i * 0.7, moving ? stride : 0.3, moving && pulls ? lean : 0.05);
-    }
+    for (int i = 0; i < n; ++i)                                                    // the whole team pulls together, in one colour
+        hands[i] = puller(im, rear + i * gap, gy, s, col, C_BG, (moving ? h->phase : 0.0) + i * 0.7, moving ? stride : 0.3, moving ? lean : 0.05);
     for (int i = 0; i < n; ++i) { capsule(im, prev.x, prev.y, hands[i].x, hands[i].y, fmaxf(0.5f, 0.7f * u), 0xB9B9BEu); prev = hands[i]; }
     {   // what the picture is
         const char* note = "PULLERS = CPU THREADS, CARGO = PHYSICS WORK";
@@ -1049,17 +1076,47 @@ static void render_cpu(Img* im, const OvlFull* f, float sc, int top)
 #undef U
 }
 
+int ovl_merge_steps(const OvlStep* physx, unsigned physx_total, unsigned physx_size, int physx_n,
+                    const OvlStep* unified, unsigned unified_total, unsigned unified_size, int unified_n, float* ms, unsigned char* fl, int max)
+{
+    int np = physx && physx_size && physx_n > 0 ? physx_n : 0, nu = unified && unified_size && unified_n > 0 ? unified_n : 0, n, k, ip = 0, iu = 0;   // ip, iu: taken so far, from the newest back
+    int lost_p = physx && physx_size && physx_total != (unsigned)np, lost_u = unified && unified_size && unified_total != (unsigned)nu;                // that ring had older steps it cannot give
+    if (!ms || !fl || max <= 0) return 0;
+    if (!physx_size) physx_size = 1;                                           // (nothing is read from a ring without entries; this keeps the index sums defined)
+    if (!unified_size) unified_size = 1;
+    n = np + nu; if (n > max) n = max;
+    // The list ends at the first step that cannot be placed: a ring that has turned over no longer says what happened before its oldest entry, so the other ring's
+    // older steps would stand there without their neighbours (PhysX's last steps staying on the chart for good once the unified core runs everything).
+    for (k = n - 1; k >= 0; --k) {
+        unsigned p = physx_total - 1u - (unsigned)ip;                           // the newest PhysX step not taken yet; with ip == np the newest one that is gone
+        const OvlStep* u = iu < nu ? &unified[(unified_total - 1u - (unsigned)iu) % unified_size] : NULL;
+        if (u && ((int)(u->word - p) > 0 || (ip >= np && !lost_p))) { ms[k] = u->ms; fl[k] = OVL_STEP_UNIFIED; ++iu; }      // it landed after that PhysX step
+        else if (ip < np && (iu < nu || !lost_u)) { const OvlStep* h = &physx[p % physx_size]; ms[k] = h->ms; fl[k] = (unsigned char)(h->word & 3u); ++ip; }
+        else break;
+    }
+    if (k >= 0) { int cut = k + 1; n -= cut; memmove(ms, ms + cut, (size_t)n * sizeof(*ms)); memmove(fl, fl + cut, (size_t)n); }
+    return n;
+}
+
 static void render_steps(Img* im, const OvlFull* f, float sc, int top)
 {
 #define U(v) ((int)((v) * sc + 0.5f))
     int xl = U(14), xr = im->w - U(10), px9 = U(9), base = top + U(14), y0 = top + U(19), ch = U(41), aw = xr - xl, n = f->step_n, k, over = 0; float mx = 20.0f, peak = 0.0f; double sum = 0; char buf[48];
     double hz = f->step_hz > 0.0 ? f->step_hz : 60.0; float budget = (float)(1000.0 / hz);   // one step's time at the current step rate
+    unsigned c_uni = mix(C_ENHANCED, C_BRIGHT, 80); int uni = 0;               // the unified core's steps: UnhobbleX+'s purple, lightened to stand on the dark chart
+    if (!f->in.gpu && n > 0 && f->step_ms && f->step_flags) for (int i = n - (n < aw ? n : aw); i < n; ++i) if (f->step_flags[i] == OVL_STEP_UNIFIED) { uni = 1; break; }
     draw_text(im, 0, px9, xl, base, "PHYSICS STEPS", C_TEXT);
     {   // in words, under the chart: what it shows and what the colours are
         char what[48]; snprintf(what, sizeof(what), "ONE BAR PER STEP. DASHES: %d FPS LIMIT", (int)(hz + 0.5));
         static const struct { unsigned c; const char* s; } key[3] = { { C_ON, "UNHOBBLEX" }, { C_OFF, OVL_ORIGINAL_NAME }, { 0x6E737Du, "TOO SMALL TO SPLIT" } };
         int pxN = fit_px(U(FULL_NOTE_PX), aw, what), kb = y0 + ch + U(25), kx = xl, sq = U(5);
         draw_text(im, 0, pxN, xl, y0 + ch + U(13), what, C_TEXT);
+        if (uni) {                                                             // some of the bars are the unified core's: a fourth colour, with shorter names so the row still fits
+            const struct { unsigned c; const char* s; } key4[4] = { { c_uni, "UNIFIED" }, { C_ON, "UNHOBBLEX" }, { C_OFF, OVL_ORIGINAL_NAME }, { 0x6E737Du, "TOO SMALL" } };
+            int pxK = pxN;
+            for (;; --pxK) { int wsum = 0; for (int i = 0; i < 4; ++i) wsum += sq + U(4) + text_w(pxK, key4[i].s) + (i < 3 ? U(10) : 0); if (wsum <= aw || pxK <= 6) break; }
+            for (int i = 0; i < 4; ++i) { fill_rect(im, kx, kb - cap_of(pxK) / 2 - sq / 2, sq, sq, key4[i].c); kx = draw_text(im, 0, pxK, kx + sq + U(4), kb, key4[i].s, C_TEXT) + U(10); }
+        } else
         for (int i = 0; i < 3; ++i) { fill_rect(im, kx, kb - cap_of(pxN) / 2 - sq / 2, sq, sq, key[i].c); kx = draw_text(im, 0, pxN, kx + sq + U(4), kb, key[i].s, C_TEXT) + U(10); }
     }
     fill_rect(im, xl, y0, aw, ch, mix(C_BG, C_BORDER, 70));
@@ -1076,7 +1133,7 @@ static void render_steps(Img* im, const OvlFull* f, float sc, int top)
     }
     for (int j = 0; j < k; ++j) {
         int i = n - k + j, x0 = xl + (int)((long long)aw * j / k), x1 = xl + (int)((long long)aw * (j + 1) / k), w = x1 - x0, hgt; float m = f->step_ms[i];
-        unsigned c = f->step_flags[i] == OVL_STEP_PAR ? C_ON : f->step_flags[i] == OVL_STEP_OFF ? C_OFF : 0x6E737Du;
+        unsigned c = f->step_flags[i] == OVL_STEP_PAR ? C_ON : f->step_flags[i] == OVL_STEP_OFF ? C_OFF : f->step_flags[i] == OVL_STEP_UNIFIED ? c_uni : 0x6E737Du;
         if (w < 1) continue;
         if (w >= 4) --w;                                                       // a hairline gap between wide bars
         hgt = (int)((float)ch * (m > mx ? mx : (m > 0.0f ? m : 0.0f)) / mx + 0.5f); if (hgt < 1) hgt = 1;
@@ -1134,7 +1191,9 @@ int ovl_render_full(unsigned* px, int capacity_px, const OvlFull* f, float scale
                                             { "THREADS", "CPU THREADS PHYSICS RUNS ON" } };
         static const char* const g[3][2] = { { "PHYSX", "RUNS ON THE GRAPHICS CARD (NVIDIA)" }, { "TOP CORE", "BUSIEST CPU THREAD, 100% = MAXED OUT" },
                                             { "CPU HOOK", "OFF: NOTHING FOR CPU THREADS TO DO" } };
-        const char* const (*rows)[2] = f->in.gpu ? g : k;
+        static const char* const u[3][2] = { { "UNIFIED", "PART OF EACH FRAME SPENT ON PHYSICS" }, { "TOP CORE", "BUSIEST CPU THREAD, 100% = MAXED OUT" },
+                                            { "THREADS", "CPU THREADS PHYSICS RUNS ON" } };
+        const char* const (*rows)[2] = f->in.gpu ? g : f->in.fx_who == OVL_FX_UNIFIED ? u : k;
         int xl = U(14), aw = W - U(24), pxN = fit_px(U(FULL_NOTE_PX), aw, "CPU HOOK  OFF: NOTHING FOR CPU THREADS TO DO"), lw = text_w(pxN, "CPU HOOK  ");
         for (int i = 0; i < 3; ++i) { draw_text(&im, 1, pxN, xl, U(13 + 12 * i), rows[i][0], C_BRIGHT); draw_text(&im, 0, pxN, xl + lw, U(13 + 12 * i), rows[i][1], C_TEXT); }
     }

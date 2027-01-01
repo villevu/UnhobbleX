@@ -466,12 +466,30 @@ static int release_pre(void* obj, void* func, void* parms, void* result, void* c
     }
     return 0;
 }
+static void update_smoothing(void)
+{
+    static ParSmoothing state;
+    static void* prop;
+    static int failed;
+    if (failed || (!state.field && !par_rate_request(g_ctl))) return;
+    __try {
+        if (!prop) {
+            prop=ue_find_prop(ue_class(L.engine),"bSmoothFrameRate");
+            if (!prop || !ue_is_a(prop,"BoolProperty") || ue_prop_size(prop)!=4 || ue_prop_dim(prop)!=1 ||
+                ue_prop_offset(prop)<0x3c || ue_prop_offset(prop)>=0x8000 || (ue_prop_offset(prop)&3)) failed=1;
+        }
+        if (!failed && ue_alive(L.engine))
+            par_smoothing_set(g_ctl,&state,&UE_FIELD(L.engine,ue_prop_offset(prop),unsigned),(unsigned)(size_t)ue_prop_extra(prop));
+    } __except(EXCEPTION_EXECUTE_HANDLER) { failed=1; }
+    if (failed) g_ctl->rate_engine=2;
+}
 static void tick(void* obj, void* func, void* parms, void* result, void* ctx)
 {
     double now = now_s();
     if (g_ctl->magic != PARCTL_MAGIC || (now - L.last_tick < .1 && live_effects_requested()==L.effects &&
         (!L.effects || L.promax == (g_ctl->effects_promax == 1)))) return;
     L.last_tick = now;
+    update_smoothing();
     __try { update(now); }
     __except (EXCEPTION_EXECUTE_HANDLER) { fail("fault in the bridge update"); }
     scene_tick(now);

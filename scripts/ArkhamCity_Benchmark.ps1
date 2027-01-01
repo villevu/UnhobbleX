@@ -107,7 +107,7 @@ function Read-Result([hashtable]$Before) {
 # The end screen's score through Windows' own OCR (Windows.Media.Ocr; Windows PowerShell 5.1, which the panel uses). Each of the three numbers
 # (Minimum, Maximum, Average, top to bottom) is read from its own crop of the box's number column at twelve sizes, alone and with its label (I l | read as 1, O o as 0); a
 # number counts only when at least two sizes agree on it (single readings were wrong: "161" as "ISI"), and only min <= avg <= max is trusted.
-function Read-ScoreImage([Drawing.Bitmap]$Box) {
+function Read-ScoreImage([Drawing.Bitmap]$Box, [Drawing.Bitmap]$Reference = $null) {
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
     $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime]
@@ -137,6 +137,17 @@ function Read-ScoreImage([Drawing.Bitmap]$Box) {
         } }
         $best = $votes.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1
         $value = if ($best -and $best.Value -ge 2 -and @($votes.Values | Where-Object { $_ -eq $best.Value }).Count -eq 1) { [double]$best.Key } else { $null }
+        # A tie (e.g. 8 vs 9) needs independent evidence. Both thresholds
+        # must agree on every digit and the reading must be a leading OCR vote.
+        if ($null -eq $value -and $Reference -and $best) {
+            $digits = [ArkhamCityWindow]::Digits($Box, $row)
+            if ($digits -and $votes[$digits] -eq $best.Value -and $digits -eq [ArkhamCityWindow]::Digits($Reference, $row)) {
+                $value = [double]$digits
+                $texts += "$digits (OCR and both digit masks)"
+                $values += $value
+                continue
+            }
+        }
         $texts += $(if ($null -ne $value) { "$($best.Key) ($($best.Value) of 24)" } else { 'unread (' + (($votes.GetEnumerator() | ForEach-Object { "$($_.Key) x$($_.Value)" }) -join ', ') + ')' })
         if ($null -eq $value) { Write-Output ("End-screen numbers: " + ($texts -join ' | ')) | Out-Host; return $null }
         $values += $value
@@ -148,7 +159,20 @@ function Read-ScoreImage([Drawing.Bitmap]$Box) {
 function Read-Score([IntPtr]$Window, [string]$Shot) {
     try {
         $box = [ArkhamCityWindow]::ScoreBox($Window, $Shot); if (-not $box) { return $null }
-        try { $box.Save([IO.Path]::ChangeExtension($Shot, '.score.png')); return Read-ScoreImage $box } finally { $box.Dispose() }
+        try {
+            $box.Save([IO.Path]::ChangeExtension($Shot, '.score.png'))
+            $score = Read-ScoreImage $box
+            if ($score) { return $score }
+        } finally { $box.Dispose() }
+        # At 720p the antialiased strokes can join. Retry on the same frame
+        # with thinner digits, keeping the vote and min/average/max checks.
+        $frame = [Drawing.Bitmap]::new($Shot)
+        try { $box = [ArkhamCityWindow]::CropScore($frame, 190) } finally { $frame.Dispose() }
+        try {
+            $box.Save([IO.Path]::ChangeExtension($Shot, '.retry.png'))
+            $reference = [Drawing.Bitmap]::new([IO.Path]::ChangeExtension($Shot, '.score.png'))
+            try { return Read-ScoreImage $box $reference } finally { $reference.Dispose() }
+        } finally { $box.Dispose() }
     } catch { Write-Output "OCR of the end screen failed: $($_.Exception.Message)" | Out-Host; return $null }
 }
 
@@ -287,9 +311,10 @@ public static class ArkhamCityStart {
     }
     $gameId = [ArkhamCityStart]::Start($exe, $commandLine, $dir, [int16]$(if ($display.BackgroundLaunch) { 4 } else { 1 }))
     $game = Get-Process -Id $gameId -ErrorAction Stop
+    $null = $game.Handle # Keep the original process object through shutdown and restoration.
     $closeMessage = if ($StopAfterPresentSeconds -gt 0) { "Closes $StopAfterPresentSeconds seconds after the first timed frame." } elseif ($SegmentStopFile) { 'Closes when the requested segment ends.' } else { 'Closes when the benchmark has written its result.' }
     Write-Output "Batman: Arkham City benchmark started (pid $($game.Id)): $($display.Label), PhysX High, mode $StartMode ($Threads threads). $closeMessage"
-    # The pass ends on a still "Benchmark complete - press ESC" screen with the score; the score reaches benchmark.log only after ESC. The end is
+    # The pass ends on a still "Benchmark complete - press ESC" screen. Some builds never write benchmark.log. The end is
     # found by the picture: a small capture of the window (PrintWindow, so it works behind other windows) every 2 s that stops changing for 6 s.
     if (-not ('ArkhamCityWindow' -as [type])) {
         Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
@@ -318,12 +343,53 @@ public static class ArkhamCityWindow {
         using (var full = new Bitmap(r.R, r.B)) {
             using (var g = Graphics.FromImage(full)) { IntPtr dc = g.GetHdc(); try { if (!PrintWindow(h, dc, 3)) return null; } finally { g.ReleaseHdc(dc); } }
             full.Save(shot, System.Drawing.Imaging.ImageFormat.Png);
-            var box = new Rectangle((int)(r.R * 0.14), (int)(r.B * 0.055), (int)(r.R * 0.22), (int)(r.B * 0.10));
-            var o = new Bitmap(box.Width * 2, box.Height * 2);
-            using (var g = Graphics.FromImage(o)) { g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic; g.DrawImage(full, new Rectangle(0, 0, o.Width, o.Height), box, GraphicsUnit.Pixel); }
-            for (int y = 0; y < o.Height; y++) for (int x = 0; x < o.Width; x++) { var c = o.GetPixel(x, y); o.SetPixel(x, y, (c.R + c.G + c.B) / 3 > 150 ? Color.Black : Color.White); }
-            return o;
+            return CropScore(full, 150);
         }
+    }
+    public static Bitmap CropScore(Bitmap full, int threshold) {
+        var box = new Rectangle((int)(full.Width * 0.14), (int)(full.Height * 0.055), (int)(full.Width * 0.22), (int)(full.Height * 0.10));
+        var o = new Bitmap(box.Width * 2, box.Height * 2);
+        using (var g = Graphics.FromImage(o)) { g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic; g.DrawImage(full, new Rectangle(0, 0, o.Width, o.Height), box, GraphicsUnit.Pixel); }
+        for (int y = 0; y < o.Height; y++) for (int x = 0; x < o.Width; x++) { var c = o.GetPixel(x, y); o.SetPixel(x, y, (c.R + c.G + c.B) / 3 > threshold ? Color.Black : Color.White); }
+        return o;
+    }
+    // The score uses square digits. Read the horizontal and vertical strokes
+    // inside each ink box, only when Windows OCR cannot resolve a row.
+    public static string Digits(Bitmap box, int row) {
+        int h = box.Height / 3, top = row * h, start = -1;
+        string result = "";
+        for (int x = box.Width * 7 / 10; x < box.Width; x++) {
+            bool ink = false;
+            for (int y = top; y < top+h; y++) if (box.GetPixel(x,y).R == 0) { ink = true; break; }
+            if (ink) { if (start < 0) start = x; continue; }
+            if (start < 0) continue;
+            int w = x-start, a = top+h, b = top;
+            for (int i = start; i < x; i++) for (int y = top; y < top+h; y++)
+                if (box.GetPixel(i,y).R == 0) { a = Math.Min(a,y); b = Math.Max(b,y); }
+            int height = b-a+1;
+            if (height < h*.36 || height > h*.58 || w < height*.35 || w > height*.99) return null;
+            Func<double,double,bool> on = (u,v) => box.GetPixel(start+(int)(u*w),a+(int)(v*height)).R == 0;
+            string shape = "";
+            foreach (bool bit in new [] {on(.5,.08),on(.13,.33),on(.86,.33),on(.5,.49),on(.13,.62),on(.86,.62),on(.5,.91),on(.5,.33),on(.5,.62)})
+                shape += bit ? "1" : "0";
+            // Top, upper left/right, middle, lower left/right, bottom,
+            // then the two interior samples for the stem and diagonals.
+            switch (shape) {
+                case "111011100": result += "0"; break;
+                case "100100111": result += "1"; break;
+                case "101000101": case "101100101": result += "2"; break;
+                case "101101100": result += "3"; break;
+                case "101011001": result += "4"; break;
+                case "110101100": result += "5"; break;
+                case "110111100": result += "6"; break;
+                case "101100001": case "100100001": result += "7"; break;
+                case "111111100": result += "8"; break;
+                case "111101100": result += "9"; break;
+                default: return null;
+            }
+            start = -1;
+        }
+        return start < 0 && result.Length > 0 && result.Length <= 4 ? result : null;
     }
     public static double Diff(byte[] a, byte[] b) { double s = 0; for (int i = 0; i < a.Length; i++) s += Math.Abs(a[i] - b[i]); return s / a.Length; }
     public static void Escape(IntPtr h) { PostMessage(h, 0x100, (IntPtr)0x1B, (IntPtr)0x00010001); System.Threading.Thread.Sleep(80); PostMessage(h, 0x101, (IntPtr)0x1B, unchecked((IntPtr)(int)0xC0010001)); }
@@ -380,7 +446,11 @@ public static class ArkhamCityWindow {
                 if ($still -ge 3) {
                     Write-Output ("Benchmark pass complete after {0:0} s (picture still)." -f $timer.Elapsed.TotalSeconds)
                     $result = Read-Score $game.MainWindowHandle (Join-Path $run 'end-screen.png')
-                    if ($result) { break }
+                    if ($result) {
+                        Write-Output 'Score captured. Press Esc in the game to exit normally if it stays open. Automatic cleanup follows in 15 seconds.'
+                        [ArkhamCityWindow]::Escape($game.MainWindowHandle)
+                        break
+                    }
                     Write-Output 'Could not read the score from the end screen; pressing ESC for benchmark.log.'
                     [ArkhamCityWindow]::Escape($game.MainWindowHandle); $escapeAt = $timer.Elapsed.TotalSeconds
                 }
@@ -401,7 +471,11 @@ public static class ArkhamCityWindow {
     if ($frameMap) { $frameMap.Dispose() }
     if ($game -and -not $game.HasExited) {
         [void]$game.CloseMainWindow()
-        if (-not $game.WaitForExit($(if ($segmentStopped) { 2000 } else { 15000 }))) { Write-Output 'The game did not close on request; stopping it.'; Stop-Process -Id $game.Id -Force -ErrorAction SilentlyContinue; [void]$game.WaitForExit(10000) }
+        if (-not $game.WaitForExit($(if ($segmentStopped) { 2000 } else { 15000 }))) {
+            Write-Output 'The game did not close on request; stopping it.'
+            try { $game.Kill() } catch { if (-not $game.HasExited) { throw } }
+            if (-not $game.WaitForExit(10000)) { throw "Game still running. Close it before restoring from $run." }
+        }
     }
     if ($game -and -not $segmentRun -and -not $result -and $before) { # the engine may write the result while it shuts down
         $result = Read-Result $before

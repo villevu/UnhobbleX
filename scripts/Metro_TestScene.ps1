@@ -9,7 +9,10 @@
 #   saves        auto_save and the chapter *.player files: a level load autosaves over the player's Continue point.
 #   game folder  physx_par.txt (the start mode: '0' = Off, else the thread count; written for every run, since the player's own startup
 #                default may say Off), par_enhanced.txt (Last Light: start in Enhanced), par_window.txt (titled window at 20,20), par_bgactive.txt (background mode, below),
-#                frontline.mbcfg (2033 benchmark: 1 run, PhysX on), par_metro_take.txt (fire take, -ReplayTrack; loader/par_metro_take.c).
+#                frontline.mbcfg (2033 benchmark: 1 run, PhysX on), par_metro_take.txt (fire take, -ReplayTrack; loader/par_metro_take.c),
+#                par_ll_ownfluid.txt (Last Light, -OwnFluid: arms UnhobbleX's own Mode 3 fluid; loader/par_ll_ownfluid.cpp. Backed up only with
+#                -OwnFluid or when one is already there, which is then taken away for the run, so a run without the switch is never armed).
+# The loader's log of the run is kept in the backup folder as physx_loader.run.log and named by a "[metro-loader-log] <path>" line.
 # A fire take closes the game once the loader reports its replay window, and prints it as "[metro-replay-window] <first> <last> <frames>".
 # A "Previous launch was unsuccessful. Start in safe mode?" prompt (after a forced close) is answered No.
 # Background mode (default; -Foreground turns it off): the game opens behind the window in use without taking the focus, and keeps rendering
@@ -26,7 +29,9 @@ param(
     [switch]$DryRun,
     [string]$RestoreOnly,
     [ValidateSet('default','off','0.5x','2x','3x','4x')][string]$MetroSsaa = 'default',
-    [string]$ReplayTrack                       # Last Light levels: a fire take (scripts\takes\metroll_*.json) the loader plays with a controller only the game sees
+    [string]$ReplayTrack,                      # Last Light levels: a fire take (scripts\takes\metroll_*.json) the loader plays with a controller only the game sees
+    [switch]$OwnFluid,                         # Last Light: write par_ll_ownfluid.txt for the run (UnhobbleX's own fluid; fluids are ours only when created in Mode 3)
+    [string]$OwnFluidOptions                   # its option lines, comma-separated (fast, hide 1, hide 2, late, mixed 0, visual 0, snapshot); passed through unchecked
 )
 $UxRoot=if((Split-Path $PSScriptRoot -Leaf) -eq 'scripts'){Split-Path $PSScriptRoot}else{$PSScriptRoot}   # repo root in the source tree; the extracted copy keeps everything flat
 $ErrorActionPreference = 'Stop'
@@ -306,6 +311,10 @@ if ($Route -eq 'benchmark') {
     $map = $Matches[1]
 } else { throw "Unsupported Metro route: $Route" }
 if ($MetroSsaa -ne 'default' -and -not $map) { throw 'SSAA levels are available for Metro: Last Light level scenes.' }
+if ($OwnFluid -and $is2033) { throw 'The own fluid preview is available for Metro: Last Light only.' }
+if ($OwnFluidOptions -and -not $OwnFluid) { throw '-OwnFluidOptions needs -OwnFluid.' }
+$ownFluidLines = @(if ($OwnFluidOptions) { $OwnFluidOptions.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } })
+if (@($ownFluidLines | Where-Object { $_ -match '[\x00-\x1F"]' }).Count) { throw 'Invalid own fluid option.' }
 $takeLines = $null; $takeSeconds = 0
 if ($ReplayTrack) {
     if (-not $map) { throw 'Fire takes are available for Metro: Last Light level scenes.' }
@@ -345,15 +354,21 @@ if ((Live $exeName).Count -or (Live $benchName).Count) { throw "Close $exeName b
 $maxMapGraphics = $map -and -not $display.Windowed
 $effectiveSsaa = if ($MetroSsaa -ne 'default') { $MetroSsaa } elseif ($maxMapGraphics) { '4x' }
 $gameFiles = @('physx_par.txt', 'par_enhanced.txt', 'par_window.txt', 'par_bgactive.txt', 'physx_loader.log', 'par_metro_take.txt') +$(if ($is2033 -and -not $map) { @('frontline.mbcfg') } else { @() })
+$ownFluidFile = Join-Path $dir 'par_ll_ownfluid.txt'
+$ownFluidStray = -not $OwnFluid -and (Test-Path -LiteralPath $ownFluidFile)   # one left in the folder would arm this run: taken away for it, put back after
+if ($OwnFluid -or $ownFluidStray) { $gameFiles += 'par_ll_ownfluid.txt' }
 $cfgFiles = @(Cfg-Files)
 $targets = @($gameFiles | ForEach-Object { Join-Path $dir $_ }) + $cfgFiles
 foreach ($saveDir in Save-Dirs) { $targets += @(Get-ChildItem -LiteralPath $saveDir -File | Where-Object { $_.Name -ne 'steam_autocloud.vdf' } | ForEach-Object FullName) }
 if ($DryRun) {
-    [pscustomobject]@{ Game = $Game; Directory = $dir; Route = $Route; Command = $(if ($map) { "$exeName -map $map" } else { "$benchName, $runButton" })
+    $plan = [pscustomobject]@{ Game = $Game; Directory = $dir; Route = $Route; Command = $(if ($map) { "$exeName -map $map" } else { "$benchName, $runButton" })
         Window = $display.Label
         SSAA = $(if ($map -and -not $effectiveSsaa) { 'Saved setting' } else { $effectiveSsaa })
         FireTake = $(if ($takeLines) { "$($take.segments.Count) segments, $takeSeconds s after loading" } else { $null })
         StartMode = $StartMode; Threads = $(if ($StartMode -eq 'off') { 0 } else { $Threads }); Seconds = $Seconds; FilesBackedUpAndRestored = $targets.Count; SaveFolders = ((Save-Dirs) -join '; ') }
+    if ($OwnFluid) { $plan | Add-Member NoteProperty OwnFluid ('par_ll_ownfluid.txt: ' + $(if ($ownFluidLines.Count) { $ownFluidLines -join '; ' } else { 'no options' })) }
+    elseif ($ownFluidStray) { $plan | Add-Member NoteProperty OwnFluid 'off (the par_ll_ownfluid.txt in the game folder is taken away for the run)' }
+    $plan
     exit 0
 }
 
@@ -424,6 +439,10 @@ try {
     $takePath = Join-Path $dir 'par_metro_take.txt'
     if ($takeLines) { [IO.File]::WriteAllText($takePath, ($takeLines -join "`r`n") + "`r`n"); Write-Output "Fire take: $($take.title) ($($take.segments.Count) inputs from the chapter screen on; measured $([Math]::Round(($durationMs - $take.measure_from_ms) / 1000.0, 1)) s from $([Math]::Round($take.measure_from_ms / 1000.0, 1)) s)." }
     else { [IO.File]::Delete($takePath) }
+    if ($OwnFluid) {                                                        # (backed up) read by the loader of every game process, also one Steam restarts
+        [IO.File]::WriteAllText($ownFluidFile, ((@('# UnhobbleX test scene (Metro_TestScene.ps1 -OwnFluid); restored after the run') + $ownFluidLines) -join "`r`n") + "`r`n")
+        Write-Output ("Own fluid armed (par_ll_ownfluid.txt" + $(if ($ownFluidLines.Count) { ': ' + ($ownFluidLines -join '; ') } else { ', no options' }) + ')' + $(if ($StartMode -ne 'enhanced') { "; the run starts in $StartMode, and only fluids created in Mode 3 are UnhobbleX's." } else { '.' }))
+    } elseif ($ownFluidStray) { [IO.File]::Delete($ownFluidFile); Write-Output 'par_ll_ownfluid.txt taken away for this run (put back afterwards).' }
     $bgFile = Join-Path $dir 'par_bgactive.txt'
     if ($Foreground) { Remove-Item -LiteralPath $bgFile -ErrorAction SilentlyContinue } else { [IO.File]::WriteAllText($bgFile, '') }
     $where = if ($Foreground -or (Test-Path -LiteralPath (Join-Path $dir 'par_frontlaunch.txt'))) { 'window in front' } else { 'window in the background' }
@@ -507,6 +526,7 @@ try {
     Stop-All
     $log = Join-Path $dir 'physx_loader.log'
     if (Test-Path -LiteralPath $log) { Copy-Item -LiteralPath $log -Destination (Join-Path $run 'physx_loader.run.log') -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath (Join-Path $run 'physx_loader.run.log')) { Write-Output "[metro-loader-log] $(Join-Path $run 'physx_loader.run.log')" }
     Restore-Run $run
     $new = @(Get-ChildItem -LiteralPath $resultsDir -Directory -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Name } | Sort-Object Name)
     if ($new.Count) {

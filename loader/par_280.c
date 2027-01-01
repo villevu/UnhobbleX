@@ -15,6 +15,7 @@
 #include <xmmintrin.h>
 #include "par_ctl.h"
 #include "par_bench.h"
+#include "par_batch.h"
 
 extern void logf_(const char* fmt, ...);
 
@@ -39,9 +40,28 @@ static const Core280 g_cores[] = {
 typedef void (__fastcall *pkt_fn)(void* self, void* edx, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6, void* a7,
                                   void* a8, void* a9, void* a10, void* a11, void* a12, void* a13);
 typedef struct Def { void* self; void* a[NARGS]; unsigned local[2]; unsigned weight; LONGLONG dt; } Def;
-typedef struct Queue { Def* d; unsigned n, cap; int active; void* ret; Def* t; unsigned tcap; unsigned char* arena; size_t acap;
+typedef struct Queue { Def* d; unsigned n, cap; int active, passthrough; void* ret; Def* t; unsigned tcap; unsigned char* arena; size_t acap;
                        int bench, reason, off; LARGE_INTEGER start; } Queue;
 static __declspec(thread) Queue t_q;
+static __declspec(thread) unsigned t_depth;
+static BatchPool g_deferred;
+static int g_batch_mode;
+static volatile LONG g_helper_work;
+
+// A failed growth leaves the old allocation and capacity intact.
+#ifndef DEFER_REALLOC
+#define DEFER_REALLOC realloc
+#endif
+static int reserve_defs(Def** data, unsigned* cap, unsigned count)
+{
+    if (count <= *cap) return 1;
+    if (count > SIZE_MAX / sizeof(Def)) return 0;
+    Def* next = (Def*)DEFER_REALLOC(*data, count * sizeof(Def));
+    if (!next) return 0;
+    *data = next;
+    *cap = count;
+    return 1;
+}
 
 static pkt_fn g_pkt;
 void* g_280_stage;                       // the unpatched stage function (called from the thunk)
@@ -78,6 +98,18 @@ static void run_one(Def* d)
     else run_packet(d, d->a[1], d->a[2]);
     QueryPerformanceCounter(&b); d->dt = b.QuadPart - a.QuadPart;
 }
+static void run_deferred(Batch* batch, unsigned slot, void* scratch, int first)
+{
+    Def* tasks = (Def*)batch->context;
+    unsigned i = batch_claim(batch);
+    if (i >= batch->count) return;
+    if (slot && !g_helper_work) _InterlockedExchange(&g_helper_work, 1);
+    do {
+        run_one(&tasks[i]);
+        i = batch_claim(batch);
+    } while (i < batch->count);
+}
+
 static void run_loop(Job* j)
 {
     for (;;) { LONG i = _InterlockedIncrement(&j->next) - 1; if ((unsigned)i >= j->n) break; run_one(&j->d[i]); }
@@ -95,12 +127,15 @@ static DWORD WINAPI worker_main(LPVOID p)
     }
     return 0;
 }
+// Worker stack reservation. 4 MB as in the BL2 pool; 1 MB on Cryostasis's 2.7.3 cores (par_280_install), where each worker uses 16 KB of it (measured
+// 2026-12-16, Glacier) and the exe is not Large Address Aware: 11 workers x 4 MB were 44 MB of its 2 GB.
+static unsigned g_stack_reserve = 4u << 20;
 static void ensure_pool(int helpers)
 {
     while (g_nw < helpers && g_nw < MAX_WORKERS) {
         int i = g_nw;
         g_w[i].go = CreateEventA(NULL, FALSE, FALSE, NULL); g_w[i].done = CreateEventA(NULL, FALSE, FALSE, NULL);
-        g_w[i].th = CreateThread(NULL, 4 << 20, worker_main, &g_w[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        g_w[i].th = CreateThread(NULL, g_stack_reserve, worker_main, &g_w[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (!g_w[i].th) { CloseHandle(g_w[i].go); CloseHandle(g_w[i].done); break; }
         ++g_nw;
     }
@@ -141,8 +176,16 @@ static void __fastcall hook_defer(void* self, void* edx, void* a1, void* a2, voi
                                   void* a8, void* a9, void* a10, void* a11, void* a12, void* a13)
 {
     Queue* q = &t_q;
-    if (!q->active) { g_pkt(self, edx, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13); return; }
-    if (q->n == q->cap) { q->cap = q->cap ? q->cap * 2 : 1024; q->d = (Def*)realloc(q->d, sizeof(Def) * q->cap); }
+    // A verified stage has at most 1024 packets. If capture ever exceeds
+    // storage, drain the saved prefix once before forwarding the suffix.
+    if (q->active && !q->passthrough && t_depth <= 1 && q->n == q->cap &&
+        (g_batch_mode || !reserve_defs(&q->d, &q->cap, q->cap ? q->cap * 2 : 1024))) {
+        logf_("par/280: capture exhausted, draining in order");
+        for (unsigned i = 0; i < q->n; ++i) run_packet(&q->d[i], q->d[i].a[1], q->d[i].a[2]);
+        q->n = 0;
+        q->passthrough = 1;
+    }
+    if (!q->active || q->passthrough || t_depth > 1) { g_pkt(self, edx, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13); return; }
     Def* d = &q->d[q->n++];
     d->self = self;
     d->a[0] = a1; d->a[1] = a2; d->a[2] = a3; d->a[3] = a4; d->a[4] = a5; d->a[5] = a6; d->a[6] = a7; d->a[7] = a8; d->a[8] = a9; d->a[9] = a10; d->a[10] = a11; d->a[11] = a12; d->a[12] = a13;
@@ -158,14 +201,20 @@ static double g_st_work, g_st_max, g_st_pieces, g_st_units, g_st_helpers;   // s
 void __cdecl par280_begin(void* ret)
 {
     Queue* q = &t_q; ParCtl* ctl = g_ctl;
-    q->ret = ret; q->n = 0; q->active = 0;
+    q->ret = ret; q->passthrough = 0; q->n = 0; q->active = 0;
     q->bench = g_bench_on; q->reason = 0;
     q->off = !ctl->enabled;
     QueryPerformanceCounter(&q->start);  // Serial/Off stages need normal telemetry too.
-    ctl->heartbeat++; par_cfg_watch(ctl); ++g_coll_epoch;
+    ctl->heartbeat++; par_cfg_watch(ctl); _InterlockedIncrement(&g_coll_epoch);
     int want = ctl->enabled ? ctl->threads : 1;
     if (want < 2 && !me_sleep_requested()) { _InterlockedIncrement(&g_calls_ser); return; }
     if (_InterlockedCompareExchange(&g_busy, 1, 0) != 0) { q->reason = 2; _InterlockedIncrement(&g_calls_busy); ctl->calls_busy++; return; }   // another scene owns the pool
+    if (g_batch_mode && (!reserve_defs(&q->d, &q->cap, 1024) || !batch_acquire(&g_deferred))) {
+        _InterlockedExchange(&g_busy, 0);
+        _InterlockedIncrement(&g_calls_ser);
+        logf_("par/280: capture preparation failed, forwarding original calls");
+        return;
+    }
     q->active = 1;
 }
 
@@ -176,6 +225,7 @@ void* __cdecl par280_flush(void)
     if (!q->active) {
         LARGE_INTEGER end; QueryPerformanceCounter(&end);
         double us = (double)(end.QuadPart - q->start.QuadPart) / g_freq_us;
+        if (par_slow_frame_ms()) { InterlockedExchangeAdd(&g_frm_coll_us, (LONG)us); InterlockedIncrement(&g_frm_coll_calls); }
         par_ctl_push(q->off ? PC_FLAG_OFF : PC_FLAG_SMALL, us / 1000.0);
         if (q->bench) par_bench_original(0, q->reason, us);
         return q->ret;
@@ -192,13 +242,29 @@ void* __cdecl par280_flush(void)
         double pred_us = total * cost->us, target_us = pred_us / (want * 4.0); if (target_us < 100.0) target_us = 100.0;
         unsigned unit = (unsigned)(target_us / cost->us); if (unit < 1) unit = 1; if (g_unit_override) unit = g_unit_override;
         unsigned nt = 0; size_t bytes = 0;
+        Def* tasks;
+        int helpers = 0;
+        double wait_us = 0;
         for (unsigned i = 0; i < q->n; ++i) {
             Def* d = &q->d[i]; unsigned lo, hi, k = 1; rec_units((unsigned char*)d->a[1], (unsigned char*)d->a[2], &lo, &hi);
             if (d->weight > unit && hi > lo + 1) { k = (d->weight + unit - 1) / unit; if (k > hi - lo) k = hi - lo; if (k > 64) k = 64; }
-            d->dt = k; nt += k; if (k > 1) bytes += (size_t)k * (size_t)((char*)d->a[2] - (char*)d->a[1]);
+            if (k > SIZE_MAX / sizeof(Def) - nt) goto drain;
+            d->dt = k; nt += k;
+            if (k > 1) {
+                size_t span = (uintptr_t)d->a[2] - (uintptr_t)d->a[1];
+                if (span > (SIZE_MAX - bytes) / k) goto drain;
+                bytes += k * span;
+            }
         }
-        if (q->tcap < nt) { free(q->t); q->tcap = nt + nt / 2 + 64; q->t = (Def*)malloc(sizeof(Def) * q->tcap); }
-        if (q->acap < bytes) { free(q->arena); q->acap = bytes + bytes / 2 + 4096; q->arena = (unsigned char*)malloc(q->acap); }
+        if (q->tcap < nt && !reserve_defs(&q->t, &q->tcap, nt + nt / 2 + 64)) goto drain;
+        tasks = q->t;
+        if (q->acap < bytes) {
+            if (bytes > SIZE_MAX - bytes / 2 - 4096) goto drain;
+            size_t cap = bytes + bytes / 2 + 4096;
+            unsigned char* arena = (unsigned char*)DEFER_REALLOC(q->arena, cap);
+            if (!arena) goto drain;
+            q->arena = arena; q->acap = cap;
+        }
         unsigned char* out = q->arena; nt = 0;
         for (unsigned i = 0; i < q->n; ++i) {
             Def* d = &q->d[i]; unsigned k = (unsigned)d->dt, lo, hi; d->dt = 0;
@@ -213,10 +279,23 @@ void* __cdecl par280_flush(void)
         }
         Job j; j.d = q->t; j.n = nt; j.next = 0;
         { unsigned short cw; __asm { fnstcw cw } j.cw = cw; j.csr = _mm_getcsr(); }
-        int helpers = (int)nt - 1; if (helpers > want - 1) helpers = want - 1;
+        helpers = nt ? (int)nt - 1 : 0; if (helpers > want - 1) helpers = want - 1;
         { double min_us = ctl->min_us < 0 ? 0 : ctl->min_us; if (pred_us < min_us && !g_unit_override) helpers = 0; }   // not worth waking anybody
+        if (g_batch_mode) {
+            BatchStats stats;
+            if (g_batch_mode == 2 || !ctl->enabled) helpers = 0;
+            if (!batch_prepare(&g_deferred, helpers, g_stack_reserve, 0)) goto drain;
+            if (helpers) qsort(tasks, nt, sizeof(Def), cmp_def);
+            if (!batch_execute(&g_deferred, helpers, nt, run_deferred, tasks, &stats)) goto drain;
+            helpers = (int)stats.woke;
+            wait_us = (double)stats.wait / g_freq_us;
+            if (stats.signal_failures || stats.wait_failures)
+                logf_("par/280: batch wake/join issue (%u/%u)", stats.signal_failures, stats.wait_failures);
+            if (_InterlockedCompareExchange(&g_helper_work, 2, 1) == 1)
+                logf_("par/280: batch helper performed collision work");
+            goto joined;
+        }
         if (helpers > 0) { ensure_pool(helpers); if (helpers > g_nw) helpers = g_nw; }
-        double wait_us = 0;
         if (helpers > 0) {
             qsort(q->t, nt, sizeof(Def), cmp_def);                                  // heaviest first
             g_job = &j;
@@ -228,10 +307,19 @@ void* __cdecl par280_flush(void)
             WaitForMultipleObjects((DWORD)helpers, h, TRUE, INFINITE);
             if (q->bench) { QueryPerformanceCounter(&wb); wait_us = (double)(wb.QuadPart - wa.QuadPart) / g_freq_us; }
         } else run_loop(&j);
+        goto joined;
+
+drain:
+        // The stage already ran. Only the original unsplit packets are
+        // replayable, and only before the first task has been dispatched.
+        logf_("par/280: plan preparation failed, draining in order");
+        tasks = q->d; nt = q->n; helpers = 0;
+        for (unsigned i = 0; i < nt; ++i) run_one(&tasks[i]);
+joined:
         if (me_sleep_stage) me_sleep_finish();
         QueryPerformanceCounter(&t1);
         double wall_ms = (double)(t1.QuadPart - t0.QuadPart) / g_freq_us / 1000.0, work = 0, mx = 0;
-        for (unsigned i = 0; i < nt; ++i) { double ms = (double)q->t[i].dt / g_freq_us / 1000.0; work += ms; if (ms > mx) mx = ms; }
+        for (unsigned i = 0; i < nt; ++i) { double ms = (double)tasks[i].dt / g_freq_us / 1000.0; work += ms; if (ms > mx) mx = ms; }
         if (total) cost->us = 0.7 * cost->us + 0.3 * (work * 1000.0 / total);
         g_st_work += work; g_st_max += mx; g_st_pieces += nt; g_st_units += total; g_st_helpers += helpers;
         if (q->bench) par_bench_phase(5, nt, (unsigned)helpers, (double)(t1.QuadPart - q->start.QuadPart) / g_freq_us,
@@ -243,11 +331,13 @@ void* __cdecl par280_flush(void)
         } else { _InterlockedIncrement(&g_calls_small); par_ctl_push(PC_FLAG_SMALL, wall_ms); }
     } else if (q->bench) { QueryPerformanceCounter(&t1); par_bench_original(0, 0, (double)(t1.QuadPart - q->start.QuadPart) / g_freq_us); }
     me_sleep_stage = 0;
+    if (g_batch_mode) batch_release(&g_deferred);
     _InterlockedExchange(&g_busy, 0);
     {   // where the stage's wall time goes: the original stage itself (serial: it builds the packets' shape lists and queues them) and the parallel run
         static double s_ser, s_par; static unsigned s_n; static DWORD s_log;
         LARGE_INTEGER e; QueryPerformanceCounter(&e);
         s_ser += (double)(t0.QuadPart - q->start.QuadPart) / g_freq_us; s_par += (double)(e.QuadPart - t0.QuadPart) / g_freq_us; ++s_n;
+        if (par_slow_frame_ms()) { InterlockedExchangeAdd(&g_frm_coll_us, (LONG)((double)(e.QuadPart - q->start.QuadPart) / g_freq_us)); InterlockedIncrement(&g_frm_coll_calls); }
         DWORD now = GetTickCount();
         if (now - s_log > 5000) { static unsigned s_fr; unsigned fr = g_ctl->frames_total; double secs = (now - s_log) / 1000.0;
             if (s_log) logf_("par/280: last %.1f s: %.1f fps, %.2f collision stage calls per frame", secs, (fr - s_fr) / secs, fr != s_fr ? (double)s_n / (fr - s_fr) : 0.0); s_fr = fr;
@@ -274,6 +364,22 @@ static __declspec(naked) void thunk_stage(void)
     }
 }
 
+// Same ECX and callee-popped 14 stack arguments as the stage. Keep the
+// return address on the native stack. Recursive calls must never reset the
+// outer TLS queue, even when entered during planning or the caller's drain.
+typedef void (__fastcall *stage_fn)(void*, void*, void*, void*, void*, void*, void*, void*,
+                                   void*, void*, void*, void*, void*, void*, void*, void*);
+static void __fastcall batch_stage(void* self, void* edx, void* a1, void* a2, void* a3, void* a4, void* a5,
+                                   void* a6, void* a7, void* a8, void* a9, void* a10, void* a11, void* a12, void* a13, void* a14)
+{
+    if (++t_depth == 1) par280_begin(NULL);
+    else _InterlockedIncrement(&g_coll_epoch);
+    ((stage_fn)g_280_stage)(self, edx, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+    if (t_depth == 1) par280_flush();
+    else _InterlockedIncrement(&g_coll_epoch);
+    --t_depth;
+}
+
 void par_280_report(void)
 {
     if (g_calls_par || g_calls_ser || g_calls_busy || g_calls_small)
@@ -293,10 +399,14 @@ static void retarget(unsigned char* base, unsigned site, void* to)
     VirtualProtect(p, 5, old, &old); FlushInstructionCache(GetCurrentProcess(), p, 5);
 }
 
+#include "me_cloth_probe.h"
+
 // `base` = a core already identified by file size + CRC in par.c; `which` = index into g_cores
 int par_280_install(unsigned char* base, int which)
 {
     if (which < 0 || which >= (int)(sizeof(g_cores) / sizeof(g_cores[0]))) return 0;
+    const int cryo = which == 3 || which == 4 || which == 6;  // .50, .28, .56/.57
+    g_stack_reserve = cryo ? 1u << 20 : 4u << 20;
     const Core280* c = &g_cores[which];
     const unsigned RVA_STAGE = c->stage, RVA_STAGE_SITE = c->stage_site, RVA_PKT = c->pkt, RVA_PKT_SITE = c->pkt_site;
     static const unsigned char sig_stage[] = { 0x83, 0xEC, 0x14, 0x57, 0x33, 0xFF, 0x39, 0x7C, 0x24, 0x34, 0x89, 0x4C, 0x24, 0x08 };
@@ -314,8 +424,19 @@ int par_280_install(unsigned char* base, int which)
     g_pkt = (pkt_fn)(base + RVA_PKT); g_280_stage = base + RVA_STAGE;
     { char e[16]; if (GetEnvironmentVariableA("PXPAR_280UNIT", e, sizeof(e)) > 0) g_unit_override = (unsigned)atoi(e); }
     retarget(base, RVA_PKT_SITE, (void*)hook_defer);
-    retarget(base, RVA_STAGE_SITE, (void*)thunk_stage);
+    // This switch only selects the collision pool. Cryostasis keeps its own
+    // filter hooks, neighbour and dynamics workers and per-build FP policy.
+    g_batch_mode = 0;
+    if (cryo || which == 0 || which == 1 || which == 2 || which == 5 || which == 7) {
+        char mode[2];
+        if (GetEnvironmentVariableA("PXPAR_BATCH", mode, sizeof mode) == 1 && (mode[0] == '1' || mode[0] == '2'))
+            g_batch_mode = mode[0] - '0';
+    }
+    if (g_batch_mode) logf_("par/280: deferred batch executor %s, collision stack reserve %u bytes",
+                             g_batch_mode == 2 ? "caller-only" : "parallel", g_stack_reserve);
+    retarget(base, RVA_STAGE_SITE, g_batch_mode ? (void*)batch_stage : (void*)thunk_stage);
     if (which == 1) me_sleep_install(base);
+    if (which == 1) me_cloth_probe_install(base);
     logf_("par/280: EXPERIMENTAL collision-stage hook installed in %s (stage core+0x%X, per packet core+0x%X)", c->name, RVA_STAGE, RVA_PKT);
     return 1;
 }

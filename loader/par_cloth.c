@@ -121,6 +121,29 @@ static const ClothCore g_coreArkham33 = {
     &g_layout281_33,
 };
 
+// Mirror's Edge's bundled 2.8.0.7 core (2,976,848 bytes, CRC32 BC1603A1; par.c verifies the file). ClothSystem::simulate, the five phase functions,
+// the profiler helpers and the scratch pool start with the 2.8.1.51 bytes above and use its cloth and scene offsets (particles, shapes, +3DCh, +1D0h,
+// 56-byte zone records); the cloth vtable moved down two slots (asleep 120h, flags 144h; iterations still 94h) and the particle record orders its
+// vectors differently (hash_skip: the address words +1Ch, +4Ch, +6Ch, +7Ch and the contact-shape pointer +5Ch differ between two identical serial minisim runs; +0Ch as on 2.8.1). One difference in ClothSystem::simulate: its solver loop runs the
+// iterations outside and the cloths inside, 2.8.1 the other way round. Each cloth still gets its iterations in order, and nothing under the solver
+// writes the wake counter (+A4h), iteration count (+80h) or flags (+A8h) that loop reads, so running a cloth's iterations together gives the same states.
+// The contact phase has 2.8.1's never-initialised threshold in the triangle-mesh test (core+0xF6BA0, callback core+0xF5370 = 2.8.1's 0x1DB60 /
+// 0x1C330; see the notes at STATE_RESIDUE), so the contact split runs here too (g_split_call0), with the marker start (g_split_sub). Bit-identical in
+// minisim's clothtest -Meshes and run in the game (MIRRORS_EDGE_AUDIT.md); par.c still installs it only on request (PXPAR_ME_CLOTH=1). docs/MIRRORS_EDGE_AUDIT.md, "Step 2: the core mapped".
+static const ClothLayout g_layoutME = { 0x21608, 0x2160C, 0x3DC, 0x120, 0x144, 0x94, 1, 0x88880088u, 0x1D0, 0x750E0, 0x75180 };
+static const ClothCore g_coreME = {
+    "2.8.0.7 (Mirror's Edge bundled, 2,976,848 bytes)",
+    0xF9D50, { 0x83, 0xEC, 0x14, 0x8B, 0x41, 0x04, 0x53, 0x8B, 0x98, 0xDC, 0x03, 0x00 }, 12, 6,
+    0xE22C0, 0xF0CD0, 0xE2540, 0xE2570, 0xF10B0,
+    0x243860, 0, 0, 0x2141C0, 0x214260, 0x2BF9F0,
+    { 0x83, 0xEC, 0x20, 0x56, 0x8B, 0xF1, 0x8B, 0x86, 0x04, 0x16, 0x02, 0x00 },
+    { 0xD9, 0xEE, 0x83, 0xEC, 0x18, 0xD9, 0xC0, 0x56, 0xD9, 0x44, 0x24, 0x20 },
+    { 0x83, 0xEC, 0x0C, 0x83, 0xB9, 0xD0, 0x2C, 0x04, 0x00, 0x00, 0x75, 0x1F },
+    { 0x56, 0x8B, 0xF1, 0x83, 0xBE, 0xD0, 0x2C, 0x04, 0x00, 0x00, 0x75, 0x42 },
+    { 0x83, 0xEC, 0x10, 0x56, 0x8B, 0xF1, 0xF6, 0x86, 0xA8, 0x00, 0x00, 0x00 },
+    &g_layoutME,
+};
+
 // cloth object layout (offsets verified in the disassembly of the functions above)
 #define CL_PARTICLES_BEGIN  (g_cc->layout->particles_begin) // particle records, 0x80 bytes each
 #define CL_PARTICLES_END    (g_cc->layout->particles_end)
@@ -172,7 +195,8 @@ static unsigned g_serial_kinds;   // developer: bit k of the number in par_cloth
 //     that no shape test can produce is stored in the dword as soon as the last of those meshes has been handled, i.e. after the last possible read;
 //     nothing can have written it before that.  At the end of the particle the dword therefore says exactly
 //     whether a later shape test wrote it and what ("out"), or whether the value would have travelled through.  (For cloths without a mesh nothing
-//     reads the dword, so the marker is planted up front.  Cloths with a mesh behind another kind of shape or with a heightfield stay one task.)
+//     reads the dword, so the marker is planted up front.  Cloths with a mesh behind another kind of shape or with a heightfield stay one task -
+//     except with the marker start, g_split_sub below, which cuts a mesh at any place in the list.)
 //   * the triangle callback is hooked at its comparison and notes, per particle, the smallest and largest x the value was compared against;
 //   * when all ranges are done, the scene thread walks the particles in serial order with the true value: a particle that ran with a different
 //     "in" is fine if no noted x lies between the two values (every comparison went the same way, so the particle did exactly what the serial
@@ -192,12 +216,19 @@ static void run_range(struct CTask* t);
 static void __fastcall city_cloth_step(unsigned index, void* edx, void* system, float dt);
 // ---- what the triangle callback compared the value against (hook at core+0x1C5AD).  Integer code only: the x87 stack is nearly full there.
 static __declspec(thread) unsigned* t_xrec;                  // { smallest key, largest key } of the particle being run by this thread, or NULL
+// Marker start (g_split_sub, every split core since 2026-12-17): every particle starts with STATE_SENT in the dword instead of a real value, and the hook hands the
+// comparison the particle's start value (t_in) whenever it reads the marker - i.e. exactly when the serial loop would have read the value carried in.
+// A value written earlier in the same particle is compared as it is and not noted (it does not depend on the start value).  At the end of the
+// particle the dword is STATE_SENT if and only if nothing wrote it.  This needs no list order, so a mesh behind boxes or spheres is cut too.
+static __declspec(thread) unsigned t_in; static __declspec(thread) int t_sub; static int g_split_sub;
 static unsigned fkey(unsigned bits) { if (bits == 0x80000000u) bits = 0; return (bits & 0x80000000u) ? ~bits : bits | 0x80000000u; }   // float order as unsigned order
-static void __cdecl rec_x(unsigned bits)
+static unsigned __cdecl rec_x(unsigned bits, unsigned val)    // returns the value the comparison uses
 {
     unsigned* r = t_xrec; unsigned k;
-    if (!r || (bits & 0x7FFFFFFFu) > 0x7F800000u) return;    // x is NaN: the comparison is unordered whatever the value is
+    if (t_sub) { if (val != STATE_SENT) return val; val = t_in; }   // marker start: only a read of the carried-in value depends on it
+    if (!r || (bits & 0x7FFFFFFFu) > 0x7F800000u) return val;    // x is NaN: the comparison is unordered whatever the value is
     k = fkey(bits); if (k < r[0]) r[0] = k; if (k > r[1]) r[1] = k;
+    return val;
 }
 // would every noted comparison "value <= x" go the same way with b as with a?  (a NaN value compares unordered: taken, like the smallest value)
 static int same_decisions(unsigned a, unsigned b, const unsigned* r)
@@ -210,9 +241,10 @@ static int same_decisions(unsigned a, unsigned b, const unsigned* r)
 // one particle with a planted start value; returns what it leaves in the dword (repair on the scene thread)
 static unsigned run_one(void* cloth, unsigned particle, unsigned value, unsigned* xr, unsigned last_mesh)
 {
-    range_fn f = F_state_mark; unsigned res = 0; StateRange r; StateRange* pr = &r;
+    range_fn f = g_split_sub ? F_state_plain : F_state_mark; unsigned res = 0; StateRange r; StateRange* pr = &r;
     r.origin[0] = r.origin[1] = r.origin[2] = 0.0f; r.first = particle; r.end = particle + 1; r.last_mesh = last_mesh;
     xr[0] = 0xFFFFFFFFu; xr[1] = 0; t_xrec = xr;
+    if (g_split_sub) { t_in = value; t_sub = 1; value = STATE_SENT; }
     __asm {
         mov eax, value
         mov [esp - STATE_RESIDUE], eax
@@ -223,7 +255,7 @@ static unsigned run_one(void* cloth, unsigned particle, unsigned value, unsigned
         mov eax, [esp - STATE_RESIDUE]
         mov res, eax
     }
-    t_xrec = NULL;
+    t_xrec = NULL; t_sub = 0;
     return res;
 }
 static int g_split_on, g_split_guess_set; static unsigned g_split_chunk = 64, g_split_guess;   // g_split_guess: PXPAR_CLOTHGUESS forces the "in" guess (correctness sweeps)
@@ -236,7 +268,10 @@ static int g_split_on, g_split_guess_set; static unsigned g_split_chunk = 64, g_
 #define S281_NSHAPES   0x215DC     // ... and their number
 static int g_split_noguard;   // PXPAR_CLOTHGUARD=0: never pause the split (correctness sweeps)
 // 2.8.1.33: the same machine code, the contact routine 0x80 bytes and the triangle callback 0x5D0 bytes lower (the RVAs in this section are 2.8.1.51's)
-static int g_split_rd, g_split_cd;
+// Mirror's Edge's 2.8.0.7: the routine at core+0xE1BE0 has the same size, frame, locals and bytes at every place patched here; only its two shape
+// filters are called in the other order, so the first call sits 6 bytes earlier (g_split_call0). The triangle callback (core+0xF5370) is the 2.8.1
+// code, and the frames from the routine down to the triangle-mesh test (core+0xF6E10, 0xF6BA0) are 2.8.1's, so STATE_RESIDUE holds there too.
+static int g_split_rd, g_split_cd; static unsigned g_split_call0 = 0x577B;
 static unsigned char* make_state_copy(unsigned char* core, int mark)
 {
     unsigned char* base = core + g_split_rd;
@@ -246,7 +281,7 @@ static unsigned char* make_state_copy(unsigned char* core, int mark)
                                           0x83, 0xC0, 0x01, 0xC1, 0xF9, 0x07, 0x3B, 0xC1, 0x89, 0x44, 0x24, 0x1C, 0x0F, 0x82, 0x89, 0xF9, 0xFF, 0xFF };                          // 5CF9..5D23
     static const unsigned char clr0[] = { 0xC6, 0x83, 0x00, 0x16, 0x02, 0x00, 0x00 }, clr1[] = { 0x88, 0x8B, 0x00, 0x16, 0x02, 0x00 }, exit_[] = { 0x5B, 0x81, 0xC4, 0xDC, 0x00, 0x00, 0x00, 0xC2, 0x04, 0x00 };
     static const unsigned char wrap[] = { 0x83, 0xEC, 0x0C, 0x83, 0xB9, 0xD0, 0x2C, 0x04, 0x00, 0x00, 0x75, 0x1F, 0xF6, 0x81, 0xA8, 0x00, 0x00, 0x00, 0x04, 0x75, 0x16 };
-    static const unsigned calls[] = { 0x577B, 0x578F, 0x5826 };                 // the only calls; the routine has no branch that leaves it
+    const unsigned calls[] = { g_split_call0, 0x578F, 0x5826 };                 // the only calls; the routine has no branch that leaves it
     if (memcmp(base + 0x5682, head, sizeof(head)) || memcmp(base + 0x5CF9, tail, sizeof(tail)) || memcmp(base + 0x5D28, clr0, sizeof(clr0)) ||
         memcmp(base + 0x5D39, clr1, sizeof(clr1)) || memcmp(base + 0x5D3F, exit_, sizeof(exit_)) || memcmp(core + g_cc->f_state, wrap, sizeof(wrap))) return NULL;
     static const unsigned char next[] = { 0x8B, 0x44, 0x24, 0x10, 0x83, 0xC0, 0x01, 0x3B, 0x83, 0xDC, 0x15, 0x02, 0x00 };   // 582E: next shape (all paths of the shape loop meet here)
@@ -311,7 +346,8 @@ static unsigned char* make_state_copy(unsigned char* core, int mark)
     DWORD old; VirtualProtect(c, room, PAGE_EXECUTE_READ, &old); FlushInstructionCache(GetCurrentProcess(), c, room);
     return c;
 }
-// the triangle callback's comparison "fld [edi+0Ch] / fcomp st(4)": note x (st(3) before the load), then do the two instructions and go back
+// the triangle callback's comparison "fld [edi+0Ch] / fcomp st(4)": note x (st(3) before the load), then load the value rec_x returns (the
+// dword itself, or with the marker start the particle's start value) and compare, and go back
 static int hook_callback(unsigned char* base)
 {
     static const unsigned char site[] = { 0xD9, 0x47, 0x0C, 0xD8, 0xDC, 0xDF, 0xE0, 0xDD, 0xDB, 0xF6, 0xC4, 0x41 };   // 1C5AD (no branch enters the first five bytes)
@@ -319,12 +355,14 @@ static int hook_callback(unsigned char* base)
                                        0xD9, 0xC3,                                      // fld st(3)            x (the original load below needs the same free register)
                                        0xD9, 0x1C, 0x24,                                // fstp dword ptr [esp]
                                        0x50, 0x51, 0x52,                                // push eax / ecx / edx
-                                       0xFF, 0x74, 0x24, 0x0C,                          // push dword ptr [esp+0Ch]
+                                       0xFF, 0x77, 0x0C,                                // push dword ptr [edi+0Ch]  the value
+                                       0xFF, 0x74, 0x24, 0x10,                          // push dword ptr [esp+10h]  x
                                        0xE8 };                                          // call rec_x
-    static const unsigned char b[] = { 0x83, 0xC4, 0x04,                                // add esp,4
+    static const unsigned char b[] = { 0x83, 0xC4, 0x08,                                // add esp,8
+                                       0x89, 0x44, 0x24, 0x0C,                          // mov [esp+0Ch],eax         the value to compare (rec_x)
                                        0x5A, 0x59, 0x58,                                // pop edx / ecx / eax
+                                       0xD9, 0x04, 0x24,                                // fld dword ptr [esp]       (was fld dword ptr [edi+0Ch])
                                        0x83, 0xC4, 0x04,                                // add esp,4
-                                       0xD9, 0x47, 0x0C,                                // fld dword ptr [edi+0Ch]   (original)
                                        0xD8, 0xDC,                                      // fcomp st(4)               (original)
                                        0xE9 };                                          // jmp core+0x1C5B2
     unsigned char* tgt = base + 0x1C5AD + g_split_cd; unsigned char* stub; unsigned char* w; DWORD old;
@@ -466,11 +504,12 @@ static void run_range(CTask* t)
     range_fn f = t->mark ? F_state_mark : F_state_plain; StateRange r; StateRange* pr = &r; void* cloth = t->cloth;
     unsigned cur = t->plant, got = 0, pv; unsigned* after = t->after; unsigned* inv = t->inv; unsigned* xr = t->xr; const unsigned char* snap = t->snap; int mark = t->mark;
     r.origin[0] = r.origin[1] = r.origin[2] = 0.0f; r.last_mesh = (unsigned)(mark - 1);
+    if (g_split_sub) f = F_state_plain;
     for (unsigned k = t->first; k < t->end; ++k) {
         if (PARTICLE_SKIPPED(snap + (size_t)k * 0x80)) { after[k] = STATE_SENT; continue; }
         r.first = k; r.end = k + 1; inv[k] = cur; xr[2 * k] = 0xFFFFFFFFu; xr[2 * k + 1] = 0;
-        pv = mark ? cur : STATE_SENT;                               // no mesh: nothing reads the dword, the marker can go in up front
-        t_xrec = mark ? &xr[2 * k] : NULL;
+        pv = mark && !g_split_sub ? cur : STATE_SENT;                // no mesh: nothing reads the dword, the marker can go in up front
+        t_xrec = mark ? &xr[2 * k] : NULL; t_in = cur; t_sub = g_split_sub;
         __asm {
             mov eax, pv
             mov [esp - STATE_RESIDUE], eax
@@ -483,7 +522,7 @@ static void run_range(CTask* t)
         }
         after[k] = got; if (got != STATE_SENT) cur = got;
     }
-    t_xrec = NULL;
+    t_xrec = NULL; t_sub = 0;
 }
 
 // ---- the compartment's broadphase-op recorder (2.8.1.33 addresses below; 2.8.1.51 has the same code, see q_install).  A cloth compartment keeps a grid of the cells its cloths cover; the finish phase of
@@ -1382,7 +1421,7 @@ static void __fastcall run_cloth_sim(void* selfv, void* edx, float dt)
     if (g_clive) _InterlockedIncrement((volatile LONG*)&ctl->heartbeat);
     int en = ctl->enabled; int want = en ? ctl->threads : 1; if (want > MAX_CW + 1) want = MAX_CW + 1;
     int unsupported = n > 2048;
-    if (g_clive && !unsupported) for (unsigned i = 0; i < n; ++i) {
+    if ((g_clive || g_cc == &g_coreME) && !unsupported) for (unsigned i = 0; i < n; ++i) {
         if (vcall(C[i], VT_FLAGS) & 0x2000u) { unsupported = 1; break; } // hardware cloth stays with its original scheduler
     }
     double wall = 0;
@@ -1394,6 +1433,14 @@ static void __fastcall run_cloth_sim(void* selfv, void* edx, float dt)
     if (reason < 0 && load->known && load->work_us < min_us) reason = 4;
     if (reason < 0 && load->known && load->par_us > 0 && (load->steps & 63) &&
         load->par_us > 0.8f * (load->ser_us > 0 ? load->ser_us : load->work_us)) reason = 5;
+    // With the marker start the carried value lives in load->residue; the original code would read the stack slot instead.  Reasons 4 and 5 come
+    // and go with measured times, so a step that falls back to the original code would break the chain at moments that differ from run to run:
+    // run those steps through the phases on the scene thread (want 1) instead.  A single small cloth (reason 1) too, so that cloths coming and going
+    // in a level do not move the chain between the two places either.  (Reason 0, the hook off, and 3, unsupported, keep the original code.)
+    if (g_split_sub && g_split_on && ((reason == 1 && n) || reason == 4 || reason == 5)) {
+        reason = -1; want = 1;
+        if (!load && !(load = sys_load(sys))) reason = 3;   // reason 1 never fetched the scene's record (a NULL load crashed the Arkham fixture, 2026-12-17)
+    }
     SceneCost* model = NULL;
     if (reason < 0) {
         if (g_model_mode) {
@@ -1466,7 +1513,7 @@ static void __fastcall run_cloth_sim(void* selfv, void* edx, float dt)
               // where are the readers of the residue dword?  NxShapeType 6 = triangle mesh, 7 = heightfield (its callback was not analysed)
               unsigned ns = *(unsigned*)(c + S281_NSHAPES); unsigned** list = *(unsigned***)(c + S281_SHAPES);
               mode = 0;
-              for (unsigned k = 0; k < ns && mode >= 0; ++k) { unsigned ty = vcall((unsigned char*)(size_t)list[k][2], 4); if (ty == 7 || (ty == 6 && k != (unsigned)mode)) mode = -1; else if (ty == 6) ++mode; }   // meshes: only as the first shapes
+              for (unsigned k = 0; k < ns && mode >= 0; ++k) { unsigned ty = vcall((unsigned char*)(size_t)list[k][2], 4); if (ty == 7 || (ty == 6 && k != (unsigned)mode && !g_split_sub)) mode = -1; else if (ty == 6) ++mode; }   // meshes: only as the first shapes (any place with the marker start)
           }
           if (np && mode >= 0) {
               unsigned char* snap = mem; unsigned* after; unsigned* inv; unsigned* xr;
@@ -1579,7 +1626,7 @@ static void __fastcall run_cloth_sim(void* selfv, void* edx, float dt)
                           t_dbg_us[i][2] / 1000.0, t_dbg_us[i][3] / 1000.0, t_dbg_us[i][4] / 1000.0);
         logf_("%s", line);
         if (g_split_on) logf_("cloth: SPLIT particles %ld, ran with a wrong start value %ld, repaired %ld, paused %ld times (ranges of %u)", g_split_live, g_split_wrongin, g_split_repaired, g_split_paused, g_split_chunk);
-        if (g_cc == &g_coreArkham || g_cc == &g_coreArkham33) for (unsigned i = 0; i < n && i < 16; ++i) {
+        if (g_cc == &g_coreArkham || g_cc == &g_coreArkham33 || g_cc == &g_coreME) for (unsigned i = 0; i < n && i < 16; ++i) {
             // which shapes each cloth is tested against, in list order (NxShapeType: 0 plane 1 sphere 2 box 3 capsule 4 wheel 5 convex 6 triangle mesh 7 heightfield)
             unsigned char* c = C[i]; unsigned ns = *(unsigned*)(c + S281_NSHAPES); unsigned** list = *(unsigned***)(c + S281_SHAPES);
             unsigned hist[9] = { 0 }; char seq[80]; unsigned q = 0; int first_mesh = -1;
@@ -1688,8 +1735,8 @@ static void mafia_scenes_without_cpu_hooks(void)
 void par_cloth_install(unsigned char* base, int core_variant_283, int stats)
 {
     if (core_variant_283 == 0 && g_ctl->game == PC_GAME_MAFIA) { mafia_scenes_without_cpu_hooks(); return; }
-    if (core_variant_283 != 1 && core_variant_283 != 2 && core_variant_283 != 3 && core_variant_283 != 7) return;
-    const ClothCore* cc = core_variant_283 == 7 ? &g_coreArkham33 : core_variant_283 == 3 ? &g_coreArkham : core_variant_283 == 2 ? &g_coreLastLight : &g_core2010;
+    if (core_variant_283 != 1 && core_variant_283 != 2 && core_variant_283 != 3 && core_variant_283 != 5 && core_variant_283 != 7) return;
+    const ClothCore* cc = core_variant_283 == 5 ? &g_coreME : core_variant_283 == 7 ? &g_coreArkham33 : core_variant_283 == 3 ? &g_coreArkham : core_variant_283 == 2 ? &g_coreLastLight : &g_core2010;
     char dir[MAX_PATH * 2]; snprintf(dir, sizeof(dir), "%s", g_ctl->dir); char p[MAX_PATH * 2 + 32]; snprintf(p, sizeof(p), "%spar_nocloth.txt", dir);
     if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) { logf_("cloth: par_nocloth.txt present - cloth hook disabled"); return; }
     if (!sig_ok(base, cc->sys_rva, cc->sys_sig, cc->sys_sig_len) || !sig_ok(base, cc->f_prepare, cc->sig_prepare, 12) || !sig_ok(base, cc->f_pre, cc->sig_pre, 12) ||
@@ -1724,8 +1771,9 @@ void par_cloth_install(unsigned char* base, int core_variant_283, int stats)
         else if (!sig_ok(base, cc->layout->f_acquire, acq, sizeof(acq)) || !sig_ok(base, cc->layout->f_release, rel, sizeof(rel))) logf_("cloth: scratch pool code not recognised - not used");
         else { F_acquire = (acq_fn)(base + cc->layout->f_acquire); F_release = (rel_fn)(base + cc->layout->f_release); g_scratch_on = 1; }
     }
-    if (cc == &g_coreArkham || cc == &g_coreArkham33) {
+    if (cc == &g_coreArkham || cc == &g_coreArkham33 || cc == &g_coreME) {
         if (cc == &g_coreArkham33) { g_split_rd = -0x80; g_split_cd = -0x5D0; }
+        else if (cc == &g_coreME) { g_split_rd = 0xE1BE0 - S281_FN; g_split_cd = 0xF5370 - 0x1C330; g_split_call0 = 0x5775; g_split_sub = 1; }
         // On by default (2026-11-09: the benchmark's paper stretch is one cloth's contact generation); see the notes at STATE_RESIDUE.
         // Off with PXPAR_CLOTHSPLIT=0 or a file par_noclothsplit.txt; a number in par_clothsplit.txt sets the particles per range.
         int off = GetEnvironmentVariableA("PXPAR_CLOTHSPLIT", e, sizeof(e)) > 0 && e[0] == '0';
@@ -1737,6 +1785,10 @@ void par_cloth_install(unsigned char* base, int core_variant_283, int stats)
         }
         g_split_noguard = GetEnvironmentVariableA("PXPAR_CLOTHGUARD", e, sizeof(e)) > 0 && e[0] == '0';
         snprintf(p, sizeof(p), "%spar_clothnoguard.txt", dir); if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) g_split_noguard = 1;   // developer: the same as PXPAR_CLOTHGUARD=0
+        // The marker start on the 2.8.1 cores (Arkham Asylum's 2.8.1.33 and 2.8.1.51) too: default since 2026-12-17 (clothtest -Meshes identical in every
+        // case on both cores, the benchmark A/B as fast as without it; MODES.md). PXPAR_CLOTHSUB=0 goes back to the plain start (developer comparisons).
+        if (cc != &g_coreME) { g_split_sub = 1; if (GetEnvironmentVariableA("PXPAR_CLOTHSUB", e, sizeof(e)) > 0 && e[0] == '0') g_split_sub = 0; }
+        if (g_split_sub) g_split_noguard = 1;   // a paused split runs whole cloths side by side, which cannot carry the value - nothing exact is faster than the split
         if (GetEnvironmentVariableA("PXPAR_CLOTHGUESS", e, sizeof(e)) > 0) { g_split_guess = (unsigned)strtoul(e, NULL, 16); g_split_guess_set = 1; }
         if (GetEnvironmentVariableA("PXPAR_CLOTHCHUNK", e, sizeof(e)) > 0) { int v = atoi(e); if (v >= 4 && v <= 65536) g_split_chunk = (unsigned)v; }
         if (off) logf_("cloth: contact generation is not cut into particle ranges (switched off: PXPAR_CLOTHSPLIT=0 / par_noclothsplit.txt)");

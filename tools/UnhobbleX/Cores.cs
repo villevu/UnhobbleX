@@ -17,9 +17,9 @@ namespace UnhobbleX
             return Math.Max(2,Math.Min(preferred,logical));
         }
         internal static int DefaultThreadCount {get {return DefaultThreads(Environment.ProcessorCount,PhysicalCores);}}
-        // The thread count a game starts with: the CPU default, except Metro and Cryostasis, which measured best at 12 on any CPU that has them (Installer.DefaultThreads(GameDef)).
+        // The thread count a game starts with: the CPU default, except Metro, Cryostasis and Mirror's Edge, which measured best at 12 on any CPU that has them (Installer.DefaultThreads(GameDef)).
         internal static int DefaultThreadsFor(int game,int logical,int physical) {
-            if(game==GameId.Metro || game==GameId.Cryostasis)return Math.Max(2,Math.Min(12,logical));
+            if(game==GameId.Metro || game==GameId.Cryostasis || game==GameId.MirrorsEdge)return Math.Max(2,Math.Min(12,logical));
             return DefaultThreads(logical,physical);
         }
         internal static int DefaultThreadsFor(int game) {return DefaultThreadsFor(game,Environment.ProcessorCount,PhysicalCores);}

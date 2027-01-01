@@ -12,8 +12,17 @@
 #include <mutex>
 #include <thread>
 
+// ntdll: TRUE once the process is ending (ExitProcess) and DLL_PROCESS_DETACH has begun; FALSE in FreeLibrary and in an exe's own static
+// destructors, which run before ExitProcess. Imported directly: nothing to initialise (or lock) when it is first asked at exit.
+#pragma comment(lib, "ntdll.lib")
+extern "C" __declspec(dllimport) unsigned char __stdcall RtlDllShutdownInProgress(void);
+
 namespace bl2_simple_liquid {
 using namespace bl2_liquid_renderer;
+// In the loader, a Pool still alive at process exit is destroyed by the CRT after the loader's DllMain (static `nodes` in par_bl2_liquid.cpp).
+// By then ExitProcess has terminated every other thread wherever it was and PhysXCore, loaded after the loader, has had its own
+// DLL_PROCESS_DETACH. See ~Pool.
+inline bool process_ending() { return RtlDllShutdownInProgress()!=0; }
 template<class R,class... A> R call(void* object,unsigned index,A... args) {
     return ((R(__thiscall*)(void*,A...))(*(void***)object)[index])(object,args...);
 }
@@ -200,6 +209,11 @@ public:
         if(call<unsigned>(fluid,20)!=2) throw std::runtime_error("Simple pool is not using native NPI");
     }
     ~Pool() {
+        // Process exit: releaseFluid would run in a PhysXCore that has already had its DLL_PROCESS_DETACH, and the goo worker may have
+        // been terminated holding goo_lock: Windows ends the process at that wait on the spot, so the DLLs still to detach (and the
+        // loader's own exit work) never run. So neither is touched: the OS takes back the thread, the fluid and the memory with the
+        // process. (minisim/exit_teardown.cpp)
+        if(process_ending()) { if(goo_worker.joinable()) goo_worker.detach(); return; }
         if(goo_worker.joinable()) {
             { std::lock_guard<std::mutex> lock(goo_lock); goo_stop=true; }
             goo_wake.notify_one(); goo_worker.join();

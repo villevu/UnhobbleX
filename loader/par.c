@@ -25,6 +25,8 @@
 
 extern void logf_(const char* fmt, ...);
 #include "par_ctl.h"
+#include "runtime_identity.h"
+#include "par_batch.h"
 #include "par_calls.h"
 #include "par_273.h"
 #include "par_bench.h"
@@ -35,8 +37,15 @@ extern int  par_280_install(unsigned char* base, int which);
 extern void par_273_install(unsigned char* base);
 extern void par_283_tri_install(unsigned char* base, const char* dir);
 extern void ll_debris_install(unsigned char* core, const char* dir);
+extern int  par_ll_ownfluid_install(unsigned char* core, const char* dir);
+extern void par_ll_ownfluid_poll(void);                                   // Last Light: the panel's checkbox ticked while the game runs (one test per call otherwise)
+extern void par_ll_ownfluid_not_here(const char* dir, const char* core);   // read only: logs when the own fluid is armed on another core
 extern void par_283_tri_report(void);
 extern void par_280_report(void);
+extern int  par_rigid_install(unsigned char* base, unsigned site);
+extern void par_rigid_report(void);
+extern int par_me_ownfluid_install(unsigned char* core,const char* dir,int build);
+extern int par_arkham_ownfluid_install(unsigned char* core,const char* dir,int build);
 extern void par_me_install(void);
 extern void par_cloth_install(unsigned char* base, int core_variant_283, int stats);
 extern void par_cloth_report(void);
@@ -95,17 +104,20 @@ typedef struct Job {
     uint64_t query_epoch;
 } Job;
 
-typedef struct Worker { HANDLE th, go, done; unsigned char* shadow; int slot; LONGLONG lat; } Worker;
+typedef struct Worker { HANDLE th, go, done; unsigned char* shadow; int slot, initialized; volatile LONG pending; LONGLONG lat; } Worker;
 
 static Worker g_w[MAX_WORKERS];
 static int g_nw = 0;                      // number of helper threads
 static Job* volatile g_job;
-static volatile LONG g_busy = 0;
+// Both routes share the same planning buffers, so they use the same lease.
+static BatchPool g_pool;
+static int g_batch_mode; // 0 legacy, 1 shared, 2 shared with caller only
+static unsigned g_resource_fallbacks, g_first_helper_work;
 static volatile LONG g_quit = 0;
 
 // statistics (logged periodically / at process end)
 static volatile LONG g_calls_par = 0, g_calls_ser = 0, g_calls_busy = 0;
-static unsigned g_dbg_wait_us, g_dbg_tasks, g_dbg_woke, g_dbg_lat_us, g_dbg_log_us;   // per-call diagnostics for the event trace (physics thread only)
+static __declspec(thread) unsigned g_dbg_wait_us, g_dbg_tasks, g_dbg_woke, g_dbg_lat_us, g_dbg_log_us;   // per-call diagnostics for the event trace (physics thread only)
 static LONGLONG g_t_par = 0;
 
 // ------------------------------------------------------------------------------------------------ cost predictor
@@ -149,12 +161,12 @@ static void bucket_add(unsigned n, double us)
 }
 
 // ------------------------------------------------------------------------------------------------ worker pool
-static void run_tasks(Job* j, void* self, int slot)
+static void run_tasks(Job* j, void* self, int slot, Batch* batch)
 {
     uint64_t previous=t_mq_epoch;t_mq_epoch=j->query_epoch;
     __try {
     for (;;) {
-        LONG i = _InterlockedIncrement(&j->next) - 1;
+        unsigned i = batch ? batch_claim(batch) : (unsigned)_InterlockedIncrement(&j->next) - 1;
         if ((unsigned)i >= j->ntasks) break;
         void* pk = j->tasks[i].pkt;
         LARGE_INTEGER a, b; QueryPerformanceCounter(&a);
@@ -164,6 +176,27 @@ static void run_tasks(Job* j, void* self, int slot)
         j->busy[slot] += b.QuadPart - a.QuadPart;
     }
     } __finally {t_mq_epoch=previous;}
+}
+
+static void prepare_shadow(Job* j, unsigned char* shadow, int first)
+{
+    if (first) {
+        memset(shadow, 0, g_layout->bytes);
+        memcpy(shadow, j->self, g_layout->head);
+        g_ctor(shadow);
+    }
+    memcpy(shadow, j->self, g_layout->head);
+    memcpy(shadow + g_layout->tail_from, (unsigned char*)j->self + g_layout->tail_from, g_layout->tail_to - g_layout->tail_from);
+}
+
+static void packet_batch(Batch* b, unsigned slot, void* scratch, int first)
+{
+    Job* j = (Job*)b->context;
+    if (slot) {
+        prepare_shadow(j, (unsigned char*)scratch, first);
+        batch_fp_set(b->fp);
+    }
+    run_tasks(j, slot ? scratch : j->self, slot, b);
 }
 
 static void apply_fpu(const Job* j)
@@ -177,20 +210,15 @@ static DWORD WINAPI worker_main(LPVOID p)
 {
     Worker* w = (Worker*)p;
     for (;;) {
-        WaitForSingleObject(w->go, INFINITE);
+        if (WaitForSingleObject(w->go, INFINITE) != WAIT_OBJECT_0) { Sleep(1); continue; }
         if (g_quit) break;
         Job* j = g_job;
         { LARGE_INTEGER q; QueryPerformanceCounter(&q); w->lat = q.QuadPart - j->t_wake; }
-        if (!w->shadow) {
-            w->shadow = (unsigned char*)_aligned_malloc(g_layout->bytes, 64);
-            memset(w->shadow, 0, g_layout->bytes);
-            memcpy(w->shadow, j->self, g_layout->head);
-            g_ctor(w->shadow);
-        }
-        memcpy(w->shadow, j->self, g_layout->head);
-        memcpy(w->shadow + g_layout->tail_from, (unsigned char*)j->self + g_layout->tail_from, g_layout->tail_to - g_layout->tail_from);
+        prepare_shadow(j, w->shadow, !w->initialized);
+        w->initialized = 1;
         apply_fpu(j);
-        run_tasks(j, w->shadow, w->slot);
+        run_tasks(j, w->shadow, w->slot, NULL);
+        _InterlockedExchange(&w->pending, 0);
         SetEvent(w->done);
     }
     return 0;
@@ -204,8 +232,15 @@ static void ensure_pool(int helpers)                  // grows the pool to `help
         g_w[i].slot = i + 1;
         g_w[i].go = CreateEventA(NULL, FALSE, FALSE, NULL);
         g_w[i].done = CreateEventA(NULL, FALSE, FALSE, NULL);
-        g_w[i].th = CreateThread(NULL, 4 << 20, worker_main, &g_w[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-        if (!g_w[i].th) { CloseHandle(g_w[i].go); CloseHandle(g_w[i].done); break; }   // no thread: stay with the helpers we have
+        g_w[i].shadow = (unsigned char*)_aligned_malloc(g_layout->bytes, 64);
+        if (g_w[i].go && g_w[i].done && g_w[i].shadow)
+            g_w[i].th = CreateThread(NULL, 4 << 20, worker_main, &g_w[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (!g_w[i].th) {
+            if (g_w[i].go) CloseHandle(g_w[i].go);
+            if (g_w[i].done) CloseHandle(g_w[i].done);
+            _aligned_free(g_w[i].shadow);
+            break;
+        }
         ++g_nw;
     }
     if (g_nw != before) logf_("par: %d helper threads running", g_nw);
@@ -218,12 +253,20 @@ static void ensure_pool(int helpers)                  // grows the pool to `help
 // (same box bits, model, flags) repeats and whether it then gives an identical result - nothing is cached or changed.
 // Last Light's core has the same query at 1B02D0, called from its per-cell mesh loop 181280 (return address 18151A) with the same
 // arguments (OBB built on the stack, model = [shape+2C], a4 = a5 = 0), the same ret 14h and the same result container.
-typedef struct QueryMap { int variant; unsigned query_rva, ret_rva; unsigned char sig[14]; int sig_len; unsigned resize_rva; } QueryMap;   // resize_rva: 0 = no exact cache (layout not verified)
+typedef struct QueryMap { int variant; unsigned query_rva, ret_rva; unsigned char sig[14]; int sig_len; unsigned resize_rva; unsigned char resize_sig[14]; int resize_sig_len; unsigned release_rva; } QueryMap;   // resize_rva: 0 = no exact cache (layout not verified)
 static const QueryMap g_qmaps[] = {         // the first 6 bytes are whole instructions (they are copied to the trampoline)
-    { 0, 0x10CA40, 0x16ADD9, { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x74, 0x53, 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x04 }, 13, 0 },        // push ebp / mov ebp,esp / sub esp,74h
-    { 2, 0x1B02D0, 0x18151A, { 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x53, 0x55, 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x04 }, 14, 0x1AC570 },  // sub esp,88h
+    { 0, 0x10CA40, 0x16ADD9, { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x74, 0x53, 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x04 }, 13,           // push ebp / mov ebp,esp / sub esp,74h
+      0x108EB0, { 0x55, 0x8B, 0xEC, 0xD9, 0xEE, 0x83, 0xEC, 0x0C, 0x56, 0x8B, 0xF1, 0xD8, 0x5E, 0x0C }, 14, 0x1208A0 },                 // push ebp / mov ebp,esp / fldz / sub esp,0Ch / ...
+    { 2, 0x1B02D0, 0x18151A, { 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x53, 0x55, 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x04 }, 14,  // sub esp,88h
+      0x1AC570, { 0xD9, 0xEE, 0x83, 0xEC, 0x0C, 0x56, 0x8B, 0xF1, 0xD8, 0x5E, 0x0C }, 11, 0x1C4F70 },      // fldz / sub esp,0Ch / push esi / mov esi,ecx / fcomp [esi+0Ch]
+    { 6, 0x1948A0, 0x24AEF7, { 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x53, 0x55, 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x04 }, 14,
+      0x190C20, { 0xD9, 0xEE, 0x83, 0xEC, 0x0C, 0x56, 0x8B, 0xF1, 0xD8, 0x5E, 0x0C }, 11, 0x1A9660 },
+    { 1, 0x10A9C0, 0x1B69C7, { 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x53, 0x55, 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x04 }, 14,   // the 2010 core (Mafia II): instruction for instruction 2.8.3.31's
+      0x106D20, { 0xD9, 0xEE, 0x83, 0xEC, 0x0C, 0x56, 0x8B, 0xF1, 0xD8, 0x5E, 0x0C }, 11, 0x11F750 },
 };
-static const unsigned char g_sig_resize[] = { 0xD9, 0xEE, 0x83, 0xEC, 0x0C, 0x56, 0x8B, 0xF1, 0xD8, 0x5E, 0x0C };       // fldz / sub esp,0Ch / push esi / mov esi,ecx / fcomp [esi+0Ch]
+// release_rva: the mesh model's teardown (BaseModel::ReleaseBase), which every destructor and every rebuild of a model calls; the same code in all
+// four cores. push esi / mov esi,ecx / push edi / mov edi,[esi+0Ch]: 7 whole bytes, copied to the trampoline / test edi,edi
+static const unsigned char g_sig_release[] = { 0x56, 0x8B, 0xF1, 0x57, 0x8B, 0x7E, 0x0C, 0x85, 0xFF };
 static unsigned char* g_qret;               // return address of the measured call site (the query's other callers are passed through)
 typedef int (__fastcall *q_fn)(void* self, void* edx, void* a1, const float* obb, void* model, void* a4, void* a5);
 static q_fn g_origq;
@@ -352,21 +395,23 @@ static void qreport(void)
     logf_("par: QMEASURE hit age in ms: <5ms %lu, <20ms %lu, <100ms %lu, <500ms %lu, older %lu", g_qms[0].cnt, g_qms[1].cnt, g_qms[2].cnt, g_qms[3].cnt, g_qms[4].cnt);
 }
 
-// ---- exact tree-query cache (Last Light; PXPAR_QCACHE 0 off, 1 on = default, 2 re-run and compare every hit; par_noqcache.txt = off)
+// ---- exact tree-query cache (Last Light, both Metro 2033 cores and Mafia II's 2010 core; PXPAR_QCACHE 0 off, 1 on = default, 2 re-run and compare every hit; par_noqcache.txt = off)
 // The fluid collision asks the mesh's OPCODE tree (OBB collider, 1B02D0) which triangles touch each (cell, mesh) box. In Last Light's
 // benchmark ~90% of that time repeats a query with the identical 60-byte box and mesh 2-3 steps later (docs/METRO_LAST_LIGHT_AUDIT.md).
 // The answer depends only on the box, the mesh, the collider's incoming flags and its byte +130h: the call site clears the
 // first-contact and temporal-coherence flags and passes no world matrices, so no history is used (QMEASURE mode 1: 0 mismatches
-// over ~37M repeats). A hit replays what the query leaves for its readers: the triangle list in the result container (the cache's
+// over ~37M repeats; 60M on the 2024 2.8.3 core). The query, its call site, the collider and the mesh have the same layout in the mapped
+// cores (compared by instruction 2026-12-16; addresses in g_qmaps). A hit replays what the query leaves for its readers: the triangle list in the result container (the cache's
 // own, *a1, or the collider's, +134h - recorded per entry), the flags, model / mesh pointers and test counters. The collider's other
 // fields are scratch that every query recomputes before reading.
 // Layout (the game is 32-bit without large-address support): a box is {centre, extents, rotation}, and per mesh the extents and
 // rotation are the same for every cell, so (mesh, its fingerprint, flags, extents, rotation) is interned once (QIRec, 64 bytes) and
 // an entry is keyed on that identity plus the exact centre: 32 bytes, 4-way sets, 512K entries in 16 MB. Triangle lists live in a ring.
-// Guards: the key carries a fingerprint of the mesh (its pointers, counts, first triangle and vertex); entries expire 64-128 fluid
+// Guards: the key carries a fingerprint of the mesh (its pointers, counts, first triangle and vertex) and the number of times a model at that
+// address was torn down (hook_model_release: a streamed level can free a mesh and load another at the same address); entries expire 64-128 fluid
 // steps after they were computed and whenever the stage pauses (level loads) or is switched off; every 64th hit is re-run and
 // compared, and a mismatch switches the cache off for the session (logged).
-#define QC_SETS    (1 << 17)                 // x 4 ways = 512K entries x 32 bytes = 16 MB
+static unsigned g_qc_sets = 1u << 17;        // x 4 ways = 512K entries x 32 bytes = 16 MB (PXPAR_QCBITS 14..19: another power of two, for measurements)
 #define QC_WAYS    4
 #define QC_ARENA   (1 << 21)                 // ring of triangle indices (8 MB)
 #define QC_MAXRES  4095                      // longer results are not cached
@@ -394,6 +439,18 @@ static volatile LONG g_qc_floor;             // entries stamped before this step
 static LONGLONG g_qc_last_qpc; static int g_qc_last_en = -1;
 static resize_fn g_qc_resize;
 static QCS* volatile g_qcs_list;
+static volatile LONG g_qc_gen[4096], g_qc_released;                            // teardowns per model address (a shared slot only retires more)
+static int g_qc_noretire;                                                      // PXPAR_QCNORETIRE=1: without that guard, for the test that shows it is needed
+static unsigned qc_gen_slot(unsigned model) { return ((model >> 3) ^ (model >> 15)) & 4095; }
+typedef void (__fastcall *release_fn)(void* self, void* edx);
+static release_fn g_orig_release;
+static void __fastcall hook_model_release(void* self, void* edx)
+{
+    if (((void**)self)[3] || ((void**)self)[4]) {                             // it had a tree: its answers are over
+        _InterlockedIncrement(&g_qc_gen[qc_gen_slot((unsigned)(size_t)self)]); _InterlockedIncrement(&g_qc_released);
+    }
+    g_orig_release(self, edx);
+}
 static __declspec(thread) QCS* t_qcs;
 
 static QCS* qcs_get(void)
@@ -471,7 +528,7 @@ static int __fastcall hook_qc(void* self, void* edx, void* a1, const float* obb,
     // the set comes from (mesh, flags, centre), so its first read (usually from memory) overlaps the identity work below;
     // the entry still compares the full identity
     unsigned h = qc_fin(qc_mix(qc_mix(qc_mix(qc_mix(qc_mix(0x9E3779B1u, (unsigned)(size_t)m), fin), key[0]), key[1]), key[2]));
-    QCEnt* set = g_qc + QC_WAYS * (h & (QC_SETS - 1));
+    QCEnt* set = g_qc + QC_WAYS * (h & (g_qc_sets - 1));
     if(!g_qc_local){_mm_prefetch((const char*)set, _MM_HINT_T0); _mm_prefetch((const char*)set + 64, _MM_HINT_T0);}
     unsigned step = (unsigned)g_stepid, floor_ = (unsigned)g_qc_floor, maxage = QC_MAXAGE - (h >> 26);   // 64..128 steps: spread the refreshes
     // per thread and step, a mesh's fingerprint and its last interned identity (a mesh cannot change while the scene simulates)
@@ -484,6 +541,7 @@ static int __fastcall hook_qc(void* self, void* edx, void* a1, const float* obb,
         fp = qc_mix(fp, *(unsigned*)(im + 8)); fp = qc_mix(fp, *(unsigned*)(im + 0x10)); fp = qc_mix(fp, *(unsigned*)(im + 0x14));
         { const unsigned* tri = *(const unsigned**)(im + 0x10); const unsigned* vtx = *(const unsigned**)(im + 0x14);   // and a sample of the content
           if (tri && vtx && *(unsigned*)(im + 8)) for (int i = 0; i < 3; ++i) { fp = qc_mix(fp, tri[i]); fp = qc_mix(fp, vtx[i]); } }
+        if (!g_qc_noretire) fp = qc_mix(fp, (unsigned)g_qc_gen[qc_gen_slot((unsigned)(size_t)m)]);   // last: for the same content another number always gives another fp
         mo->model = (unsigned)(size_t)m; mo->step = step; mo->fp = fp; mo->iid = 0;
     }
     if (mo->iid && mo->fin == fin && mo->epoch == (unsigned)g_qi_epoch && !memcmp(mo->re, key + 3, 48)) iid = mo->iid;
@@ -579,15 +637,13 @@ static void qcreport(void)
     unsigned long long all = hit + miss + verify + ifull;
     if (!all) return;
     logf_("par: QCACHE %s: %llu queries, hits %.1f%%, re-run checks %llu (mismatches %llu), misses %.1f%% (stored %llu, not cacheable %llu, raced %llu, expired %llu, no room %llu, evicted young %llu, slot busy %llu), "
-          "box parts %ld interned (%ld restarts, %llu queries found no room), bypassed %llu",
+          "box parts %ld interned (%ld restarts, %llu queries found no room), bypassed %llu, meshes released %ld",
           g_qc_off ? "OFF after a mismatch" : g_qc_mode == 2 ? "check mode" : "on", all, 100.0 * hit / all, verify, bad, 100.0 * (miss + ifull) / all, store, big, race, expired, rfail, young, busy,
-          g_qi_count, g_qi_resets, ifull, bypass);
+          g_qi_count, g_qi_resets, ifull, bypass, g_qc_released);
 }
 
 // ------------------------------------------------------------------------------------------------ the hook
-static Task*  g_tasks;  static unsigned g_tasks_cap;
-static Clone* g_clones; static unsigned g_clones_cap;
-static double*   g_own_cost; static unsigned* g_ks; static double* g_pred_pkt; static unsigned g_pk_cap;
+static BatchBuffer g_plan_storage, g_task_storage, g_clone_storage;
 typedef struct LargeShapePlan { unsigned nodes,reason; } LargeShapePlan;
 static LargeShapePlan* g_large_plan;static unsigned g_large_plan_cap;
 static ParPacketArena g_large_arena;
@@ -651,10 +707,13 @@ static void __fastcall hook_ce60_impl(void* self, void* edx, void* a1, void* a2,
     g_dbg_wait_us = g_dbg_tasks = g_dbg_woke = g_dbg_lat_us = g_dbg_log_us = 0;
     if (g_skip) return;
     _InterlockedIncrement(&g_stepid);
-    qc_step(ctl->enabled);
-    g_min_us = ctl->min_us < 0 ? 0 : ctl->min_us; g_target_floor_us = ctl->target_us < 10 ? 10 : ctl->target_us;
-    g_split_min = ctl->split_min < 2 ? 2 : (unsigned)ctl->split_min; g_max_k = ctl->max_k < 1 ? 1 : (unsigned)ctl->max_k; g_stats = ctl->log_stats;
-    int en = ctl->enabled;                                             // read once: the UI may flip it while this step runs
+    int en = ctl->enabled; // keep the cache and scheduler on the same setting this step
+    qc_step(en);
+    int min_us = ctl->min_us, floor_us = ctl->target_us, split = ctl->split_min, max_k = ctl->max_k;
+    int stats = ctl->log_stats;
+    if (floor_us < 10) floor_us = 10;
+    if (split < 2) split = 2;
+    if (max_k < 1) max_k = 1;
     int want = en ? ctl->threads : 1; if (want > MAX_WORKERS + 1) want = MAX_WORKERS + 1; if (want < 1) want = 1;
     if (count == 0 || want <= 1) {
         LARGE_INTEGER s0, s1; QueryPerformanceCounter(&s0);
@@ -664,7 +723,7 @@ static void __fastcall hook_ce60_impl(void* self, void* edx, void* a1, void* a2,
         if (count) par_ctl_push(en ? PC_FLAG_SMALL : PC_FLAG_OFF, (double)(s1.QuadPart - s0.QuadPart) / g_freq_us / 1000.0);
         return;
     }
-    if (_InterlockedCompareExchange(&g_busy, 1, 0) != 0) {         // pool in use by another scene's thread: stay serial
+    if (!batch_acquire(&g_pool)) {         // pool in use by another scene's thread: stay serial
         _InterlockedIncrement(&g_calls_busy); ctl->calls_busy++;
         LARGE_INTEGER bs, be; if (g_bench_on) QueryPerformanceCounter(&bs);
         timed_original(self, edx, a1, a2, a3, a4, a5, pkts, count, dt);
@@ -675,11 +734,15 @@ static void __fastcall hook_ce60_impl(void* self, void* edx, void* a1, void* a2,
     unsigned callno = g_callno;
 
     // ---- per-packet prediction (from the previous step's measured cost of the same cell)
-    if (g_pk_cap < count) {
-        free(g_own_cost); free(g_ks); free(g_pred_pkt);
-        g_pk_cap = count + count / 2 + 64;
-        g_own_cost = (double*)malloc(sizeof(double) * g_pk_cap); g_ks = (unsigned*)malloc(sizeof(unsigned) * g_pk_cap); g_pred_pkt = (double*)malloc(sizeof(double) * g_pk_cap);
-    }
+    // Counts and first-particle indices are 16-bit. Bound every derived
+    // size before arithmetic and grow the three prediction arrays together.
+    if (count > 65536) goto original;
+    size_t stride = sizeof(double)*2 + sizeof(unsigned);
+    if (count > g_plan_storage.bytes / stride &&
+        !batch_reserve(&g_plan_storage, count + count/2 + 64, stride, 2u << 20)) goto original;
+    double* g_own_cost = (double*)g_plan_storage.data;
+    double* g_pred_pkt = g_own_cost + count;
+    unsigned* g_ks = (unsigned*)(g_pred_pkt + count);
     unsigned total = 0; double total_pred = 0;
     for (unsigned i = 0; i < count; ++i) {
         unsigned char* pk = (unsigned char*)pkts[i];
@@ -695,8 +758,7 @@ static void __fastcall hook_ce60_impl(void* self, void* edx, void* a1, void* a2,
         }
         g_pred_pkt[i] = p; total += n; total_pred += p;
     }
-    if (total_pred < g_min_us) {                                       // too small to be worth waking the pool
-        _InterlockedExchange(&g_busy, 0);
+    if (!total || total_pred < min_us) {                                       // too small to be worth waking the pool
         LARGE_INTEGER s0, s1; QueryPerformanceCounter(&s0);
         timed_original(self, edx, a1, a2, a3, a4, a5, pkts, count, dt); _InterlockedIncrement(&g_calls_ser);
         QueryPerformanceCounter(&s1);                                  // learn from serial calls too, so a secretly heavy one gets parallelised next time
@@ -704,13 +766,13 @@ static void __fastcall hook_ce60_impl(void* self, void* edx, void* a1, void* a2,
         if (g_bench_on) par_bench_original(0, 1, us_ser);
         par_ctl_push(PC_FLAG_SMALL, us_ser / 1000.0);
         if (total) g_avg_us_per_particle = 0.8 * g_avg_us_per_particle + 0.2 * (us_ser / total);
+        batch_release(&g_pool);
         return;
     }
-    ensure_pool(want - 1);
     int nth = want;
 
     // ---- split plan: tasks should not be longer than ~1/2 of a thread's fair share
-    double target = total_pred / (nth * 2.0); if (target < g_target_floor_us) target = g_target_floor_us;
+    double target = total_pred / (nth * 2.0); if (target < floor_us) target = floor_us;
     if (g_fix_target_us > 0) target = g_fix_target_us;
     unsigned nsplit_clones = 0, extra = 0;
     for (int iter = 0; ; ++iter) {
@@ -720,17 +782,21 @@ static void __fastcall hook_ce60_impl(void* self, void* edx, void* a1, void* a2,
             unsigned n = cell ? *(unsigned short*)(cell + 6) : 0, k = 1;
             if (n >= 2) {
                 k = (unsigned)ceil(g_pred_pkt[i] / target);
-                if (n > g_split_min) { unsigned kc = (n + CHUNK - 1) / CHUNK; if (kc > k) k = kc; }
-                if (k > n) k = n; if (k > g_max_k && n <= g_split_min) k = g_max_k; if (k < 1) k = 1;
+                if (n > (unsigned)split) { unsigned kc = (n + CHUNK - 1) / CHUNK; if (kc > k) k = kc; }
+                if (k > n) k = n; if (k > (unsigned)max_k && n <= (unsigned)split) k = (unsigned)max_k; if (k < 1) k = 1;
             }
             g_ks[i] = k; if (k > 1) { nsplit_clones += k; extra += k - 1; }
         }
         if (nsplit_clones <= g_max_clones) break;
+        if (iter >= 63) goto original; // forced minimum could itself exceed the clone budget
         target *= 1.5;
     }
     unsigned maxtasks = count + extra + 8;
-    if (g_tasks_cap < maxtasks) { free(g_tasks); g_tasks = (Task*)malloc(sizeof(Task) * maxtasks); g_tasks_cap = maxtasks; }
-    if (g_clones_cap < nsplit_clones + 8) { _aligned_free(g_clones); g_clones_cap = nsplit_clones + 64; g_clones = (Clone*)_aligned_malloc(sizeof(Clone) * g_clones_cap, 16); }
+    if (!batch_reserve(&g_task_storage, maxtasks, sizeof(Task), 4u << 20)) goto original;
+    if (nsplit_clones + 8 > g_clone_storage.bytes / sizeof(Clone) &&
+        !batch_reserve(&g_clone_storage, nsplit_clones + 64, sizeof(Clone), 10u << 20)) goto original;
+    Task* g_tasks = (Task*)g_task_storage.data;
+    Clone* g_clones = (Clone*)g_clone_storage.data;
 
     // Reserve before constructing tasks: arena growth would invalidate earlier
     // list pointers. The previous job has joined before scratch can be reused.
@@ -800,21 +866,58 @@ static void __fastcall hook_ce60_impl(void* self, void* edx, void* a1, void* a2,
     j.query_epoch=t_mq_epoch;
     j.tasks = g_tasks; j.ntasks = nt;
     j.next = 0; memset(j.busy, 0, sizeof(j.busy));
-    { unsigned short cw; __asm { fnstcw cw } j.cw = cw; j.csr = _mm_getcsr(); }
-    g_job = &j;
-    int wake = (int)nt - 1; if (wake > want - 1) wake = want - 1; if (wake > g_nw) wake = g_nw;
-    { LARGE_INTEGER tw; QueryPerformanceCounter(&tw); j.t_wake = tw.QuadPart; }
-    for (int i = 0; i < wake; ++i) SetEvent(g_w[i].go);
-    run_tasks(&j, self, 0);
-    LARGE_INTEGER tj0; QueryPerformanceCounter(&tj0);
-    if (wake > 0) {
-        HANDLE h[MAX_WORKERS];
-        for (int i = 0; i < wake; ++i) h[i] = g_w[i].done;
-        WaitForMultipleObjects((DWORD)wake, h, TRUE, INFINITE);
+    int wake = (int)nt - 1; if (wake > want - 1) wake = want - 1;
+    g_dbg_tasks = nt;
+    if (g_batch_mode) {
+        BatchStats result;
+        unsigned before = g_pool.size;
+        if (g_batch_mode == 2) wake = 0;
+        if (!batch_prepare(&g_pool, wake, 4u << 20, g_layout->bytes)) goto original;
+        if (before != g_pool.size) logf_("par: %u helper threads running (batch)", g_pool.size);
+        if (!batch_execute(&g_pool, wake, nt, packet_batch, &j, &result)) goto original;
+        QueryPerformanceCounter(&t1);
+        wake = (int)result.woke;
+        g_dbg_wait_us = (unsigned)(result.wait / g_freq_us);
+        g_dbg_lat_us = (unsigned)(result.latency / g_freq_us);
+        if (result.signal_failures || result.wait_failures)
+            logf_("par: batch drained after wake/join issue (%u/%u)", result.signal_failures, result.wait_failures);
+        if (!g_first_helper_work) for (int i = 1; i <= wake; ++i) if (j.busy[i]) {
+            g_first_helper_work = 1;
+            logf_("par: batch helper performed packet work");
+            break;
+        }
+    } else {
+        ensure_pool(want - 1);
+        if (g_nw < wake) goto original;
+        { unsigned short cw; __asm { fnstcw cw } j.cw = cw; j.csr = _mm_getcsr(); }
+        g_job = &j;
+        { LARGE_INTEGER tw; QueryPerformanceCounter(&tw); j.t_wake = tw.QuadPart; }
+        for (int i = 0; i < wake; ++i) {
+            _InterlockedExchange(&g_w[i].pending, 1);
+            if (!SetEvent(g_w[i].go)) {
+                _InterlockedExchange(&g_w[i].pending, 0);
+                wake = i;
+                break;
+            }
+        }
+        run_tasks(&j, self, 0, NULL);
+        LARGE_INTEGER tj0; QueryPerformanceCounter(&tj0);
+        if (wake > 0) {
+            HANDLE h[MAX_WORKERS];
+            for (int i = 0; i < wake; ++i) h[i] = g_w[i].done;
+            // The job lives on our stack. Validate completion even on a failed or stale event.
+            WaitForMultipleObjects((DWORD)wake, h, TRUE, 250);
+            for (int i = 0; i < wake; ++i)
+                while (_InterlockedCompareExchange(&g_w[i].pending, 0, 0)) Sleep(1);
+        }
+        QueryPerformanceCounter(&t1);
+        g_dbg_wait_us = (unsigned)((t1.QuadPart - tj0.QuadPart) / g_freq_us);
+        LONGLONG ml = 0;
+        for (int i = 0; i < wake; ++i) if (g_w[i].lat > ml) ml = g_w[i].lat;
+        g_job = NULL;
+        g_dbg_lat_us = (unsigned)(ml / g_freq_us);
     }
-    QueryPerformanceCounter(&t1);
-    g_dbg_wait_us = (unsigned)((t1.QuadPart - tj0.QuadPart) / g_freq_us); g_dbg_tasks = nt; g_dbg_woke = (unsigned)wake;
-    { LONGLONG ml = 0; for (int i = 0; i < wake; ++i) if (g_w[i].lat > ml) ml = g_w[i].lat; g_dbg_lat_us = (unsigned)(ml / g_freq_us); }
+    g_dbg_woke = (unsigned)wake;
 
     // ---- learn: per-packet cost of this step
     double sum_us = 0, slow_us = 0; unsigned slow_i = 0;
@@ -822,7 +925,7 @@ static void __fastcall hook_ce60_impl(void* self, void* edx, void* a1, void* a2,
         double us = (double)g_tasks[q].dt / g_freq_us;
         g_own_cost[g_tasks[q].owner] += us; sum_us += us;
         if (us > slow_us) { slow_us = us; slow_i = q; }
-        if (g_stats) bucket_add(g_tasks[q].n, us);
+        if (stats) bucket_add(g_tasks[q].n, us);
     }
     for (unsigned i = 0; i < count; ++i) {
         unsigned char* cell = *(unsigned char**)((unsigned char*)pkts[i] + PKT_CELL);
@@ -836,19 +939,25 @@ static void __fastcall hook_ce60_impl(void* self, void* edx, void* a1, void* a2,
     if (total) g_avg_us_per_particle = 0.9 * g_avg_us_per_particle + 0.1 * (sum_us / total);
     ++g_callno;
 
+    if (!wake) {
+        _InterlockedIncrement(&g_calls_ser);
+        par_ctl_push(PC_FLAG_SMALL, (double)(t1.QuadPart - t0.QuadPart) / g_freq_us / 1000.0);
+        batch_release(&g_pool);
+        return;
+    }
     g_t_par += t1.QuadPart - t0.QuadPart;
     LONG nc = _InterlockedIncrement(&g_calls_par);
     {
         double wall_ms = (double)(t1.QuadPart - t0.QuadPart) / g_freq_us / 1000.0, mxb = 0;
-        for (int q = 0; q <= g_nw; ++q) { double b = (double)j.busy[q] / g_freq_us / 1000.0; if (b > mxb) mxb = b; }
+        for (int q = 0; q <= wake; ++q) { double b = (double)j.busy[q] / g_freq_us / 1000.0; if (b > mxb) mxb = b; }
         par_ctl_push(PC_FLAG_PAR, wall_ms);
         par_ctl_last_parallel(count, total, nt, wake, wall_ms, sum_us / 1000.0, mxb, total_pred / 1000.0, nth);
     }
     LARGE_INTEGER tlog0; QueryPerformanceCounter(&tlog0);
-    if (!g_stats && nc % 3000 == 0) qcreport();                       // the cache's own line also without stats (Last Light never unloads the loader)
-    if (g_stats && nc % 100 == 0) {
+    if (!stats && nc % 3000 == 0) qcreport();                       // the cache's own line also without stats (Last Light never unloads the loader)
+    if (stats && nc % 100 == 0) {
         LARGE_INTEGER f; QueryPerformanceFrequency(&f);
-        double tot = 0, mx = 0; for (int q = 0; q <= g_nw; ++q) { double b = 1000.0 * (double)j.busy[q] / (double)f.QuadPart; tot += b; if (b > mx) mx = b; }
+        double tot = 0, mx = 0; for (int q = 0; q <= wake; ++q) { double b = 1000.0 * (double)j.busy[q] / (double)f.QuadPart; tot += b; if (b > mx) mx = b; }
         double wall = 1000.0 * (double)(t1.QuadPart - t0.QuadPart) / (double)f.QuadPart;
         Task* st = &g_tasks[slow_i];
         logf_("par: %ld calls, avg %.3f ms | last: %u packets, %u particles, pred %.2f ms -> %u tasks, woke %d | wall %.2f, busy sum %.2f, max thread %.2f, eff %.0f%% | slowest task %.2f ms (n=%u of packet n=%u, k=%u, pred %.2f, shapes %d)",
@@ -866,7 +975,18 @@ static void __fastcall hook_ce60_impl(void* self, void* edx, void* a1, void* a2,
     }
     { LARGE_INTEGER tlog1; QueryPerformanceCounter(&tlog1); g_dbg_log_us = (unsigned)((tlog1.QuadPart - tlog0.QuadPart) / g_freq_us); }
     if(large_mode) {static DWORD last;DWORD now=GetTickCount();if(now-last>=3000 && InterlockedCompareExchange64(&g_large_packets,0,0)){last=now;large_split_report();}}
-    _InterlockedExchange(&g_busy, 0);
+    batch_release(&g_pool);
+    return;
+
+original:
+    // Only reachable BEFORE dispatch. Never replay a partially applied packet.
+    if (++g_resource_fallbacks == 1) logf_("par: packet preparation failed, using original dispatch");
+    batch_release(&g_pool);
+    timed_original(self, edx, a1, a2, a3, a4, a5, pkts, count, dt);
+    _InterlockedIncrement(&g_calls_ser);
+    QueryPerformanceCounter(&t1);
+    if (g_bench_on) par_bench_original(0, 1, (double)(t1.QuadPart - t0.QuadPart) / g_freq_us);
+    par_ctl_push(PC_FLAG_SMALL, (double)(t1.QuadPart - t0.QuadPart) / g_freq_us / 1000.0);
 }
 
 // Entry point patched into the core: optional event trace around the real work (see par_ctl.h)
@@ -885,6 +1005,7 @@ static void __fastcall traced_ce60(void* self, void* edx, void* a1, void* a2, vo
 
 static void __fastcall hook_ce60(void* self,void* edx,void* a1,void* a2,void* a3,void* a4,void* a5,void** pkts,unsigned count,float dt) {
     uint64_t previous=t_mq_epoch;
+    par_ll_ownfluid_poll();
     if(g_mq_mode && g_ctl->enabled && g_ctl->effects_mode==1)t_mq_epoch=(uint64_t)InterlockedIncrement64(&g_mq_epoch_counter);
     LONGLONG start=par_call_begin();
     __try {traced_ce60(self,edx,a1,a2,a3,a4,a5,pkts,count,dt);}
@@ -905,10 +1026,12 @@ void par_report(void)
     extern void mafia_debris_report(void); mafia_debris_report();
     par_bl2_report();
     par_280_report();
+    par_rigid_report();
     par_cloth_report();
     qreport();
     qcreport();
     par_283_tri_report();
+    { extern void par_census_report(void); par_census_report(); }
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
     if (g_calls_par || g_calls_ser || g_calls_busy)
         logf_("par: calls parallel %ld, serial %ld, busy-fallback %ld, avg parallel call %.3f ms", g_calls_par, g_calls_ser, g_calls_busy,
@@ -920,22 +1043,28 @@ void par_report(void)
 typedef struct CoreVariant {
     const char* name; unsigned fn_rva, ctor_rva; int steal;
     unsigned char fn_sig[24]; int fn_sig_len;
-    unsigned file_bytes, file_crc32; // zero for legacy signature-only variants
+    unsigned file_bytes, file_crc32; // CRC for earlier adapters, SHA-256 for 2.8.3
     int is281;                       // 2.8.1 (1 = 2.8.1.51, 2 = 2.8.1.33)
     int is280;                      // 2.8.0 (1 = runtime build, 2 = Mirror's Edge's bundled build): the packet loop above is only used to recognise the core,
                                      // the work is in par_280.c; its NxScene vtable is not mapped (no profiler / scene trace hooks, no cloth)
+    const char* sha256;
+    unsigned alternate_bytes;          // second exact file with the same x86 sites and layout
+    const char* alternate_sha256;
 } CoreVariant;
 static const CoreVariant g_variants[] = {
-    // 0: NVIDIA PhysX System Software 2024 build of v2.8.3 (4,788,776 bytes) - Metro 2033 benchmark / modern installs
-    { "2.8.3 (4,788,776 bytes)", 0x15CE60, 0x15A260, 6,
-      { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x4C, 0x83, 0x7D, 0x20, 0x00, 0xD9, 0x45, 0x24, 0xD9, 0x51, 0x3C, 0x89, 0x4D, 0xF4 }, 19 },
+    // 0: two distinct .46 files with identical x86 code. Keep one map for this layout.
+    { "2.8.3.46", 0x15CE60, 0x15A260, 6,
+      { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x4C, 0x83, 0x7D, 0x20, 0x00, 0xD9, 0x45, 0x24, 0xD9, 0x51, 0x3C, 0x89, 0x4D, 0xF4 }, 19,
+      PX2_8_3_46_SIZE, 0, 0, 0, PX2_8_3_46_SHA,
+      PX2_8_3_46_4793792_SIZE, PX2_8_3_46_4793792_SHA },
     // 1: PhysX System Software 9.10.0513 (the one on Mafia II's disc/_3rd folder) v2.8.3 (3,032,416 bytes): sub esp,48h / cmp [esp+64h],0 / fld [esp+68h] / push ebx / mov ebx,ecx / fst [ebx+3Ch]
     { "2.8.3 (3,032,416 bytes, 2010)", 0x19CE00, 0x19A260, 8,
-      { 0x83, 0xEC, 0x48, 0x83, 0x7C, 0x24, 0x64, 0x00, 0xD9, 0x44, 0x24, 0x68, 0x53, 0x8B, 0xD9, 0xD9, 0x53, 0x3C }, 18 },
+      { 0x83, 0xEC, 0x48, 0x83, 0x7C, 0x24, 0x64, 0x00, 0xD9, 0x44, 0x24, 0x68, 0x53, 0x8B, 0xD9, 0xD9, 0x53, 0x3C }, 18,
+      PX2_8_3_37_SIZE, 0, 0, 0, PX2_8_3_37_SHA },
     // 2: original Metro: Last Light special core, 2.8.3.43. Keep the game's own core.
     { "2.8.3.43 (Metro Last Light, 3,421,504 bytes)", 0x167BD0, 0x165040, 8,
       { 0x83, 0xEC, 0x48, 0x83, 0x7C, 0x24, 0x64, 0x00, 0xD9, 0x44, 0x24, 0x68, 0x53, 0x8B, 0xD9, 0xD9, 0x53, 0x3C }, 18,
-      3421504, 0x31808860u },
+      PX2_8_3_43_SIZE, 0, 0, 0, PX2_8_3_43_SHA },
     // 3: installed 2.8.1.51 software core used by Arkham Asylum GOTY.
     { "2.8.1.51 (Arkham Asylum, 4,113,760 bytes)", 0x28DAF0, 0x28AF80, 8,
       { 0x83, 0xEC, 0x48, 0x83, 0x7C, 0x24, 0x64, 0x00, 0xD9, 0x44, 0x24, 0x68, 0x53, 0x8B, 0xD9, 0xD9, 0x53, 0x3C }, 18,
@@ -954,7 +1083,7 @@ static const CoreVariant g_variants[] = {
     //    apart from some internal struct offsets; cloth is not mapped on it.
     { "2.8.3.31 (Metro 2033, 3,650,912 bytes)", 0x231340, 0x22E7D0, 8,
       { 0x83, 0xEC, 0x48, 0x83, 0x7C, 0x24, 0x64, 0x00, 0xD9, 0x44, 0x24, 0x68, 0x53, 0x8B, 0xD9, 0xD9, 0x53, 0x3C }, 18,
-      3650912, 0x2A41ECCEu },
+      PX2_8_3_31_SIZE, 0, 0, 0, PX2_8_3_31_SHA },
     // 7: 2.8.1.33 of PhysX System Software 9.09.0814, the one Arkham Asylum brings along: variant 3 moved. Collision stage and cloth are the 2.8.1.51 code
     //    (par_280.c entry 7, par_cloth.c g_coreArkham33); the Enhanced cloth preview and the experimental cloth split stay 2.8.1.51-only.
     { "2.8.1.33 (Arkham Asylum, 4,543,768 bytes)", 0x28D680, 0x28AB10, 8,
@@ -1050,7 +1179,7 @@ void par_install(HMODULE core, const char* dir)
     g_stats = env_int("PXPAR_STATS", cfg_stats);
     g_skip = env_int("PXPAR_SKIP", cfg_skip);
     g_qmeasure = env_int("PXPAR_QMEASURE", cfg_qm);
-    g_qc_mode = env_int("PXPAR_QCACHE", 1);
+    g_qc_mode = env_int("PXPAR_QCACHE", -1);                              // -1: the core's default (below)
     g_qc_local = env_int("PXPAR_QLOCAL", 0) == 1;
     par_ctl_init(enabled, n, g_stats, dir);              // live settings (initial values; env overrides for testing)
     g_ctl->min_us = env_int("PXPAR_MINUS", 150); g_ctl->target_us = env_int("PXPAR_TARGET", 80);
@@ -1064,16 +1193,20 @@ void par_install(HMODULE core, const char* dir)
     // (par_280.c checks its code and both call sites), so it is identified by the whole file. Cloth is not mapped for this core.
     // Three builds: 2.7.3.50 (PhysX System Software 9.10.0513), the one the hook was written for; 2.7.3.28 (the PhysX 8.11.18 the demo bundles), the same
     // code at other addresses; 2.7.3.57 (PhysX 9.23.1019, current NVIDIA drivers), the same source recompiled with frame pointers (par_273.h).
+    // 2.7.3.56 (PhysX System Software of 2014-2019, for example 9.17.0329) is 2.7.3.57's code: the mapped images differ only in time stamps, build-path
+    // strings, CUDA binary metadata and the version resource (.text identical byte for byte), so it runs the 2.7.3.57 hook.
     {
+        int b56 = par_core_file_matches(core, 5320128, 0x071D9860u);
         int b273 = par_core_file_matches(core, 3724640, 0xB46092B4u) ? PAR_273_50 : par_core_file_matches(core, 4146456, 0x528B2226u) ? PAR_273_28
-                 : par_core_file_matches(core, 5315112, 0x5C746EF9u) ? PAR_273_57 : -1;
+                 : (b56 || par_core_file_matches(core, 5315112, 0x5C746EF9u)) ? PAR_273_57 : -1;
         if (b273 >= 0) {
             static const char* const names[] = { "2.7.3.50, 3,724,640 bytes", "2.7.3.28, 4,146,456 bytes", "2.7.3.57, 5,315,112 bytes" };
+            const char* name = b56 ? "2.7.3.56, 5,320,128 bytes (2.7.3.57's code)" : names[b273];
             par_273_set_build(b273);
             if (par_280_install(g_base, b273 == PAR_273_50 ? 3 : b273 == PAR_273_28 ? 4 : 6)) {
                 g_threads = n; par_ctl_set_game(PC_GAME_CRYO);
                 par_273_install(g_base);                                 // exact table CRC / SSE4.1 floor for the serial fluid stages (par_273.c)
-                logf_("par: hook installed in core %s (Cryostasis), %s, %d threads total", names[b273], enabled ? "ENABLED" : "dormant", n);
+                logf_("par: hook installed in core %s (Cryostasis), %s, %d threads total", name, enabled ? "ENABLED" : "dormant", n);
             }
             return;
         }
@@ -1083,6 +1216,7 @@ void par_install(HMODULE core, const char* dir)
     if (par_core_file_matches(core, 5827112, 0xC20196E2u)) {
         if (par_280_install(g_base, 5)) {
             g_threads = n; par_ctl_set_game(PC_GAME_ARKHAM);
+            par_arkham_ownfluid_install(g_base, dir, 3);
             logf_("par: hook installed in core 2.8.1.58, 5,827,112 bytes (Arkham Asylum; collision stage only on this build), %s, %d threads total", enabled ? "ENABLED" : "dormant", n);
         }
         return;
@@ -1094,8 +1228,18 @@ void par_install(HMODULE core, const char* dir)
             const CoreVariant* c = &g_variants[v];
             if (c->ctor_rva + sizeof(sig_ctor) > nt->OptionalHeader.SizeOfImage || c->fn_rva + c->fn_sig_len > nt->OptionalHeader.SizeOfImage) continue;
             if (!memcmp(g_base + c->fn_rva, c->fn_sig, c->fn_sig_len) && !memcmp(g_base + c->ctor_rva, c->is281 ? sig_ctor281 : sig_ctor, sizeof(sig_ctor))) {
-                if (c->file_bytes && !par_core_file_matches(core, c->file_bytes, c->file_crc32)) {
-                    logf_("par: %s file identity mismatch - hook NOT installed", c->name); return;
+                int matched = c->sha256 ? runtime_matches_module(core, c->file_bytes, c->sha256)
+                                        : par_core_file_matches(core, c->file_bytes, c->file_crc32);
+                if (c->alternate_sha256) {
+                    unsigned bytes = c->file_bytes;
+                    if (!matched) {
+                        bytes = c->alternate_bytes;
+                        matched = runtime_matches_module(core, bytes, c->alternate_sha256);
+                    }
+                    if (matched) logf_("par: verified %s (%u bytes)", c->name, bytes);
+                }
+                if (!matched) {
+                    logf_("par: %s file identity mismatch - hook NOT installed", c->name); par_ll_ownfluid_not_here(dir, c->name); return;
                 }
                 if (c->is280) {      // experimental collision-stage hook (par_280.c): opt-in until it has been validated in the game
                     char p[MAX_PATH * 2]; snprintf(p, sizeof(p), "%spar_allow280.txt", dir);
@@ -1109,33 +1253,50 @@ void par_install(HMODULE core, const char* dir)
     }
     if (!cv) {
         logf_("par: core is not a fluid build we know (signature mismatch) - hook NOT installed");
+        par_ll_ownfluid_not_here(dir, "unknown build");
         return;
     }
     if (cv->is280 || cv->is281) {                         // active 2.8.0/2.8.1 collision stage; legacy loop above is never reached by minisim
         if (par_280_install(g_base, cv->is281 == 2 ? 7 : cv->is281 ? 2 : cv->is280 - 1)) {
             g_threads = n; par_ctl_set_game(cv->is281 ? PC_GAME_ARKHAM : PC_GAME_MIRRORS);
-            if (cv->is280) par_me_install();
-            if (cv->is281) par_cloth_install(g_base, variant, g_stats);
+            if (cv->is280) { par_me_install(); par_me_ownfluid_install(g_base,dir,cv->is280); }
+            if (cv->is280 == 2) { extern void par_280_coll_install(unsigned char* base, const char* dir); par_280_coll_install(g_base, dir); }   // skips tests that cannot reach (par_273_coll.c)
+            if (cv->is281) par_rigid_install(g_base, cv->is281 == 2 ? 0xC3F58 : 0xC44E8);     // rigid debris: the scene's actor-pair search (par_rigid.c)
+            if (cv->is281) { par_cloth_install(g_base, variant, g_stats); par_arkham_ownfluid_install(g_base, dir, cv->is281); }
+            if (cv->is280 == 2 && env_int("PXPAR_ME_CLOTH", 0)) {      // Mirror's Edge cloth on the thread pool: exact in minisim with the contact split (par_cloth.c g_coreME, g_split_sub); opt-in until tried more widely
+                logf_("par: PXPAR_ME_CLOTH - Mirror's Edge cloth runs on the thread pool with the contact split (bit-identical in minisim; developer test)");
+                par_cloth_install(g_base, variant, g_stats);
+            }
             logf_("par: hook installed in core %s, %s, %d threads total", cv->name, enabled ? "ENABLED" : "dormant", n);
         }
         return;
     }
+    // Explicit pilot until game captures confirm parity. No settings file or profile changes.
+    // Verified packet layouts: 0 = .46, 1 = .37, 2 = .43, 6 = .31.
+    g_batch_mode = (variant == 0 || variant == 1 || variant == 2 || variant == 6) ? env_int("PXPAR_BATCH", 0) : 0;
+    if (g_batch_mode != 1 && g_batch_mode != 2) g_batch_mode = 0;
+    if (g_batch_mode) logf_("par: packet batch executor %s", g_batch_mode == 2 ? "caller-only" : "parallel");
     g_ctor = (ctor_fn)(g_base + cv->ctor_rva);
     g_layout = &g_layout283;                             // 2.8.0/2.8.1 returned above; their active path needs no shadow context
     unsigned char* tramp = (unsigned char*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) { logf_("par: no packet trampoline memory - hook NOT installed"); return; }
     memcpy(tramp, g_base + cv->fn_rva, cv->steal);        // whole instructions at the start of the packet loop (position independent)
     tramp[cv->steal] = 0xE9; *(int*)(tramp + cv->steal + 1) = (int)((g_base + cv->fn_rva + cv->steal) - (tramp + cv->steal + 5));
     g_orig = (ce60_fn)tramp;
-    par_calls_register(PCALL_DISPATCH_HOOK);
     DWORD old; unsigned char* tgt = g_base + cv->fn_rva;
-    VirtualProtect(tgt, 8, PAGE_EXECUTE_READWRITE, &old);
+    if (!VirtualProtect(tgt, 8, PAGE_EXECUTE_READWRITE, &old)) {
+        VirtualFree(tramp, 0, MEM_RELEASE); g_orig = NULL;
+        logf_("par: packet protection failed - hook NOT installed"); return;
+    }
     tgt[0] = 0xE9; *(int*)(tgt + 1) = (int)((unsigned char*)hook_ce60 - (tgt + 5)); for (int k = 5; k < cv->steal; ++k) tgt[k] = 0x90;
     VirtualProtect(tgt, 8, old, &old);
     FlushInstructionCache(GetCurrentProcess(), tgt, 8);
+    par_calls_register(PCALL_DISPATCH_HOOK);
     const QueryMap* qm = NULL;
     for (int i = 0; i < (int)(sizeof(g_qmaps) / sizeof(g_qmaps[0])); ++i) if (g_qmaps[i].variant == variant) qm = &g_qmaps[i];
     if (g_qmeasure && !qm) { logf_("par: QMEASURE is not mapped for this core - off"); g_qmeasure = 0; }
     if (g_qmeasure) g_qc_mode = 0;                                         // measuring the original query: no cache
+    if (g_qc_mode < 0) g_qc_mode = 1;                                      // on the 2010 core it replaces Mode 3's within-step cache (mafia_query_cache.h), which is installed when this one is off
     if (g_qc_mode && (!qm || !qm->resize_rva)) g_qc_mode = 0;
     if (g_qc_mode) { char p[MAX_PATH * 2]; snprintf(p, sizeof(p), "%spar_noqcache.txt", dir); if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) { logf_("par: par_noqcache.txt - tree-query cache off"); g_qc_mode = 0; } }
     if (g_qmeasure || g_qc_mode) {
@@ -1144,27 +1305,42 @@ void par_install(HMODULE core, const char* dir)
         const unsigned char* site = g_base + qm->ret_rva - 5;
         if (memcmp(g_base + qm->query_rva, qm->sig, qm->sig_len) || site[0] != 0xE8 || site + 5 + *(const int*)(site + 1) != g_base + qm->query_rva
             || site[5] != 0x8B || (site[6] & 0xC7) != 0x46 || site[7] != 0x10
-            || (g_qc_mode && memcmp(g_base + qm->resize_rva, g_sig_resize, sizeof(g_sig_resize)))) {
+            || (g_qc_mode && (memcmp(g_base + qm->resize_rva, qm->resize_sig, qm->resize_sig_len) || memcmp(g_base + qm->release_rva, g_sig_release, sizeof(g_sig_release))))) {
             logf_("par: query signature / call site mismatch - QMEASURE and tree-query cache off"); g_qmeasure = 0; g_qc_mode = 0;
         }
         else if (g_qc_mode) {
-            g_qc = (QCEnt*)VirtualAlloc(NULL, sizeof(QCEnt) * QC_WAYS * QC_SETS, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            int bits = env_int("PXPAR_QCBITS", 17); if (bits >= 14 && bits <= 19) g_qc_sets = 1u << bits;
+            g_qc = (QCEnt*)VirtualAlloc(NULL, sizeof(QCEnt) * QC_WAYS * g_qc_sets, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             g_qc_arena = (unsigned*)VirtualAlloc(NULL, sizeof(unsigned) * QC_ARENA, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             g_qi = (QIRec*)VirtualAlloc(NULL, sizeof(QIRec) * QI_N, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            if (!g_qc || !g_qc_arena || !g_qi) { logf_("par: tree-query cache: no memory - off"); g_qc_mode = 0; g_qc = NULL; }
-            else {
-                g_qc_resize = (resize_fn)(g_base + qm->resize_rva); g_qret = g_base + qm->ret_rva;
-                unsigned char* qt = (unsigned char*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            // The cache requires both hooks. Acquire both pages before writing either.
+            unsigned char* qt = (unsigned char*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            unsigned char* qg = g_base + qm->query_rva;
+            unsigned char* rg = g_base + qm->release_rva;
+            DWORD o2, o3;
+            int writable = g_qc && g_qc_arena && g_qi && qt && VirtualProtect(qg, 8, PAGE_EXECUTE_READWRITE, &o2);
+            if (!writable || !VirtualProtect(rg, 8, PAGE_EXECUTE_READWRITE, &o3)) {
+                if (writable) VirtualProtect(qg, 8, o2, &o2);
+                if (qt) VirtualFree(qt, 0, MEM_RELEASE);
+                if (g_qc) VirtualFree(g_qc, 0, MEM_RELEASE);
+                if (g_qc_arena) VirtualFree(g_qc_arena, 0, MEM_RELEASE);
+                if (g_qi) VirtualFree(g_qi, 0, MEM_RELEASE);
+                g_qc_mode = 0; g_qc = NULL; g_qc_arena = NULL; g_qi = NULL;
+                logf_("par: tree-query cache preparation failed - off");
+            } else {
+                g_qc_resize = (resize_fn)(g_base + qm->resize_rva); g_qret = g_base + qm->ret_rva; g_qc_noretire = env_int("PXPAR_QCNORETIRE", 0);
+                { unsigned char* rt = qt + 32;
+                  memcpy(rt, rg, 7); rt[7] = 0xE9; *(int*)(rt + 8) = (int)((rg + 7) - (rt + 12)); g_orig_release = (release_fn)rt;
+                  rg[0] = 0xE9; *(int*)(rg + 1) = (int)((unsigned char*)hook_model_release - (rg + 5)); rg[5] = 0x90; rg[6] = 0x90;
+                  VirtualProtect(rg, 8, o3, &o3); FlushInstructionCache(GetCurrentProcess(), rg, 8); }
                 memcpy(qt, g_base + qm->query_rva, 6);
                 qt[6] = 0xE9; *(int*)(qt + 7) = (int)((g_base + qm->query_rva + 6) - (qt + 11));
                 g_origq = (q_fn)qt;
-                unsigned char* qg = g_base + qm->query_rva; DWORD o2;
-                VirtualProtect(qg, 8, PAGE_EXECUTE_READWRITE, &o2);
                 qg[0] = 0xE9; *(int*)(qg + 1) = (int)((unsigned char*)hook_qc - (qg + 5)); qg[5] = 0x90;
                 VirtualProtect(qg, 8, o2, &o2);
                 FlushInstructionCache(GetCurrentProcess(), qg, 8);
                 logf_("par: exact tree-query cache %s at core+0x%X (call site returning to core+0x%X; %u entries, %u-index ring)",
-                      g_qc_mode == 2 ? "in CHECK mode (every hit re-run and compared)" : "on", qm->query_rva, qm->ret_rva, QC_WAYS * QC_SETS, QC_ARENA);
+                      g_qc_mode == 2 ? "in CHECK mode (every hit re-run and compared)" : "on", qm->query_rva, qm->ret_rva, QC_WAYS * g_qc_sets, QC_ARENA);
             }
         }
         else {
@@ -1177,17 +1353,24 @@ void par_install(HMODULE core, const char* dir)
             LARGE_INTEGER q0; QueryPerformanceCounter(&q0); g_t0_qpc = (unsigned long long)q0.QuadPart;
             g_qret = g_base + qm->ret_rva;
             unsigned char* qt = (unsigned char*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            unsigned char* qg = g_base + qm->query_rva; DWORD o2;
+            if (!qt || (g_qmeasure == 1 && !g_qt) || !VirtualProtect(qg, 8, PAGE_EXECUTE_READWRITE, &o2)) {
+                if (qt) VirtualFree(qt, 0, MEM_RELEASE);
+                if (g_qt) VirtualFree(g_qt, 0, MEM_RELEASE);
+                g_qt = NULL; g_qmeasure = 0;
+                logf_("par: QMEASURE preparation failed - off");
+                goto query_done;
+            }
             memcpy(qt, g_base + qm->query_rva, 6);
             qt[6] = 0xE9; *(int*)(qt + 7) = (int)((g_base + qm->query_rva + 6) - (qt + 11));
             g_origq = (q_fn)qt;
-            unsigned char* qg = g_base + qm->query_rva; DWORD o2;
-            VirtualProtect(qg, 8, PAGE_EXECUTE_READWRITE, &o2);
             qg[0] = 0xE9; *(int*)(qg + 1) = (int)((unsigned char*)(g_qmeasure == 2 ? (void*)hook_q2 : (void*)hook_q) - (qg + 5)); qg[5] = 0x90;
             VirtualProtect(qg, 8, o2, &o2);
             FlushInstructionCache(GetCurrentProcess(), qg, 8);
             logf_("par: QMEASURE mode %d hook installed at core+0x%X, call site returning to core+0x%X (measure only, nothing is cached)", g_qmeasure, qm->query_rva, qm->ret_rva);
         }
     }
+query_done:
     g_threads = n; g_is283 = !cv->is281 && !cv->is280;
     { char executable[MAX_PATH]; GetModuleFileNameA(NULL,executable,sizeof executable);
       const char* name=strrchr(executable,'\\'); name=name?name+1:executable;
@@ -1195,10 +1378,12 @@ void par_install(HMODULE core, const char* dir)
       par_ctl_set_game(cv->is281?PC_GAME_ARKHAM:(!_stricmp(name,"mafia2.exe") || fixture)?PC_GAME_MAFIA:PC_GAME_METRO); }
     g_mafia_split_core=variant==1 && g_ctl->game==PC_GAME_MAFIA && par_core_file_matches(core,3032416,0xB25965F1u);
     if(g_mafia_split_core)logf_("par/mafia/split: complex packet splitting ready: up to 4096 shapes, bounded 16 MiB scratch; Mode 3 only");
-    if(g_mafia_split_core)mafia_query_install(g_base,env_int("PXPAR_MAFIA_GEOMETRY_CACHE",1));
+    if(g_mafia_split_core && !g_qmeasure && !g_qc_mode)mafia_query_install(g_base,env_int("PXPAR_MAFIA_GEOMETRY_CACHE",1));
     if (!cv->is280) par_cloth_install(g_base, variant, g_stats);
     if (variant == 2) par_283_tri_install(g_base, dir);                  // Last Light: far particle-triangle tests (par_283_tri.c)
     if (variant == 2 && g_ctl->game == PC_GAME_METRO) ll_debris_install(g_base, dir);                       // Last Light Enhanced: settled-particle sleep (mafia_debris_sleep.cpp)
+    if (variant == 2 && g_ctl->game == PC_GAME_METRO) par_ll_ownfluid_install(g_base, dir);                // Last Light: opt-in own Mode 3 fluid (par_ll_ownfluid.cpp); unarmed it patches nothing
+    else if (g_ctl->game == PC_GAME_METRO) par_ll_ownfluid_not_here(dir, cv->name);                         // armed on another Metro core: one line, nothing else
     logf_("par: core %s", cv->name);
     logf_("par: hook installed at core+0x%X, %s, %d threads total, serial below %.0f us predicted, task floor %.0f us, forced split above %u particles",
           cv->fn_rva, enabled ? "ENABLED" : "dormant", n, g_min_us, g_target_floor_us, g_split_min);

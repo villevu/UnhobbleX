@@ -9,6 +9,7 @@
 //   * Any other prologue: not hooked, the panel shows "FPS not available".
 // The hook records QueryPerformanceCounter keyed by the device pointer and calls the original.  Everything is wrapped in SEH.
 #include "par_ctl.h"
+#include "par_live.h"
 #include "par_overlay_gfx.h"
 #include "par_sound.h"
 #include <stdio.h>
@@ -19,6 +20,7 @@
 #define CINTERFACE
 #include <d3d11.h>
 #include <dxgi.h>
+#include <mmsystem.h>                                                         // timeBeginPeriod (winmm.lib is linked)
 
 extern void logf_(const char* fmt, ...);
 
@@ -40,36 +42,80 @@ extern void mafia_benchmark_frame(void);
 extern void mafia_debris_poll(void);
 extern void par_metro_take_frame(void);              // par_metro_take.c: Last Light fire take (opt-in)
 
-// Explicit launcher opt-in, confined to Mafia Classic. A waitable timer yields
-// the CPU; no spin loop or system-wide timer-resolution change is needed.
-static unsigned g_mafia_fps_limit;
-static __declspec(thread) HANDLE t_mafia_timer;
-static __declspec(thread) LONGLONG t_mafia_last;
-static void mafia_frame_wait(void)
+// Main swap chain only. The setting is independent of the physics budget.
+static unsigned g_mafia_fps_limit, g_mafia_launcher;
+static int g_timer_allowed, g_timer_active;
+static unsigned display_rate(HWND window)
+{
+    static DWORD next; static unsigned hz;
+    DWORD now = GetTickCount();
+    if (!next || (LONG)(now-next) >= 0) {
+        MONITORINFOEXW info; DEVMODEW mode;
+        memset(&info,0,sizeof info); info.cbSize=sizeof info;
+        memset(&mode,0,sizeof mode); mode.dmSize=sizeof mode;
+        hz = GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTOPRIMARY),(MONITORINFO*)&info) &&
+            EnumDisplaySettingsW(info.szDevice,ENUM_CURRENT_SETTINGS,&mode) && mode.dmDisplayFrequency >= 30 ?
+            mode.dmDisplayFrequency : 0;
+        next = now + 1000;
+    }
+    return hz;
+}
+static unsigned frame_limit(HWND window)
+{
+    unsigned rate = par_rate_request(g_ctl);
+    if (g_ctl->game == PC_GAME_ALICE) par_alice_rate_tick();
+    if (g_ctl->game == PC_GAME_MAFIA && !g_ctl->rate_bench && g_mafia_fps_limit)
+        rate = g_mafia_fps_limit;
+    // The protected Mafia launcher can render thousands of menu frames per second before simulation.
+    // Keep that guard out of normal installations and out of measured gameplay.
+    if (g_ctl->game == PC_GAME_MAFIA && !g_ctl->hist_total && (rate<=1 || rate>240)) {
+        static DWORD start;
+        if (!start) start=GetTickCount();
+        if (GetTickCount()-start<5000 && g_mafia_launcher) rate=240;
+    }
+    if (g_ctl->game == PC_GAME_CRYO && g_timer_allowed) {
+        if (rate && !g_timer_active) g_timer_active = timeBeginPeriod(1) == TIMERR_NOERROR;
+        if (!rate && g_timer_active) { timeEndPeriod(1); g_timer_active = 0; }
+    }
+    if (rate == 2) {
+        unsigned hz = display_rate(window);
+        if (hz) rate = hz;
+    }
+    if (g_ctl->rate_applied != rate) {
+        logf_("par/fps: presentation policy %u (0 stock, 1 unlimited, 2 display unknown)",rate);
+        g_ctl->rate_applied = rate;
+    }
+    return rate;
+}
+static __declspec(thread) HANDLE t_timer;
+static __declspec(thread) LONGLONG t_last;
+static __declspec(thread) unsigned t_rate;
+static void frame_wait(unsigned rate)
 {
     LARGE_INTEGER now, frequency;
-    if (!g_mafia_fps_limit || g_ctl->game != PC_GAME_MAFIA) return;
+    if (t_rate != rate) { t_last = 0; t_rate = rate; }
+    if (rate < 30) return;
     QueryPerformanceFrequency(&frequency); QueryPerformanceCounter(&now);
-    if (!t_mafia_timer) {
-        t_mafia_timer = CreateWaitableTimerExW(NULL, NULL, 2 /* high resolution */, TIMER_ALL_ACCESS);
-        if (!t_mafia_timer) t_mafia_timer = CreateWaitableTimerW(NULL, FALSE, NULL);
+    if (!t_timer) {
+        t_timer = CreateWaitableTimerExW(NULL, NULL, 2 /* high resolution */, TIMER_ALL_ACCESS);
+        if (!t_timer) t_timer = CreateWaitableTimerW(NULL, FALSE, NULL);
     }
-    if (t_mafia_last) {
-        LONGLONG period = frequency.QuadPart / g_mafia_fps_limit;
-        LONGLONG deadline = t_mafia_last + period;
+    if (t_last) {
+        LONGLONG period = frequency.QuadPart / rate;
+        LONGLONG deadline = t_last + period;
         LONGLONG remaining = deadline - now.QuadPart;
         if (remaining > 0) {
             LARGE_INTEGER due; due.QuadPart = -(remaining * 10000000 / frequency.QuadPart);
-            if (t_mafia_timer && SetWaitableTimer(t_mafia_timer, &due, 0, NULL, NULL, FALSE))
-                WaitForSingleObject(t_mafia_timer, INFINITE);
+            if (t_timer && SetWaitableTimer(t_timer, &due, 0, NULL, NULL, FALSE))
+                WaitForSingleObject(t_timer, INFINITE);
             else Sleep((DWORD)((remaining * 1000 + frequency.QuadPart - 1) / frequency.QuadPart));
         }
         QueryPerformanceCounter(&now);
         // Keep the scheduled deadline to avoid accumulating timer wake-up drift.
         // A slow frame resets pacing instead of triggering a catch-up burst.
-        t_mafia_last = now.QuadPart - deadline >= period ? now.QuadPart : deadline;
+        t_last = now.QuadPart - deadline >= period ? now.QuadPart : deadline;
     } else {
-        t_mafia_last = now.QuadPart;
+        t_last = now.QuadPart;
     }
 }
 
@@ -92,7 +138,26 @@ static HRESULT STDMETHODCALLTYPE hook_present9(void* self, const RECT* a, const 
         if (!_InterlockedCompareExchange(&reported, 1, 0))
             logf_("par/mafia: D3D9 Present failed (%08lX); these calls do not represent displayed frames", (unsigned long)result);
     }
-    if (main_frame && SUCCEEDED(result)) mafia_frame_wait();
+    if (main_frame && SUCCEEDED(result)) {
+        static HWND window;
+        static DWORD next_probe;
+        DWORD now=GetTickCount();
+        if (!next_probe || (LONG)(now-next_probe)>=0) {
+            // IDirect3DDevice9::GetSwapChain(0), IDirect3DSwapChain9::GetPresentParameters.
+            typedef HRESULT (STDMETHODCALLTYPE *GetChain)(void*,UINT,void**);
+            typedef HRESULT (STDMETHODCALLTYPE *GetParams)(void*,PxD3DPP*);
+            PxD3DPP pp; void* chain=NULL;
+            next_probe=now+1000;
+            if (SUCCEEDED(((GetChain)(*(void***)self)[14])(self,0,&chain)) && chain) {
+                if (SUCCEEDED(((GetParams)(*(void***)chain)[9])(chain,&pp))) {
+                    window=pp.hDeviceWindow;
+                    g_ctl->rate_sync=!pp.PresentationInterval?10:pp.PresentationInterval==0x80000000u?11:12;
+                }
+                ((Release_t)(*(void***)chain)[2])(chain);
+            }
+        }
+        frame_wait(frame_limit(window));
+    }
     return result;
 }
 // Forced windowed mode (opt-in: a file "par_window.txt" next to the loader, optionally holding "x y" = window position, default 0 0).
@@ -163,6 +228,69 @@ static HRESULT bg_present_result(HRESULT hr)
     return bg ? S_OK : hr;
 }
 
+// Cryostasis at shader model 4 goes fullscreen at 59.94 Hz whatever the screen offers (its swap chain names no rate), so its vsync stops it at 60 fps on
+// a 144 Hz screen (2026-12-16; disabling fullscreen optimizations does not change it). A while after a swap chain is fullscreen: the highest refresh rate
+// the output has at the same size and format, through ResizeTarget (DXGI's own mode change). On by default for Cryostasis since 2026-12-16; PXPAR_REFRESH=0 turns it off.
+static int g_refresh_on; static void* volatile g_refresh_sc; static volatile LONG g_refresh_frames;
+static DXGI_MODE_DESC g_original_mode;
+static void* g_changed_sc;
+static int raise_refresh(IDXGISwapChain* sc)                          // 1 = handled (fullscreen), 0 = not fullscreen (yet)
+{
+    DXGI_SWAP_CHAIN_DESC d; BOOL full = FALSE; IDXGIOutput* out = NULL; DXGI_OUTPUT_DESC od; DEVMODEW dm;
+    if (FAILED(IDXGISwapChain_GetDesc(sc, &d)) || d.Windowed) return 0;
+    if (FAILED(IDXGISwapChain_GetFullscreenState(sc, &full, &out)) || !full || !out) { if (out) IDXGIOutput_Release(out); return 0; }
+    UINT n = 0; DXGI_MODE_DESC* modes = NULL; double cur = 0, best = 0; int bi = -1;
+    memset(&dm, 0, sizeof(dm)); dm.dmSize = sizeof(dm);
+    if (SUCCEEDED(IDXGIOutput_GetDesc(out, &od)) && EnumDisplaySettingsW(od.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) cur = dm.dmDisplayFrequency;
+    if (SUCCEEDED(IDXGIOutput_GetDisplayModeList(out, d.BufferDesc.Format, 0, &n, NULL)) && n
+        && (modes = (DXGI_MODE_DESC*)HeapAlloc(GetProcessHeap(), 0, n * sizeof(*modes))) != NULL
+        && SUCCEEDED(IDXGIOutput_GetDisplayModeList(out, d.BufferDesc.Format, 0, &n, modes))) {
+        for (UINT i = 0; i < n; ++i) {
+            const DXGI_MODE_DESC* m = &modes[i]; double hz = m->RefreshRate.Denominator ? (double)m->RefreshRate.Numerator / m->RefreshRate.Denominator : 0;
+            if (m->Width == d.BufferDesc.Width && m->Height == d.BufferDesc.Height && hz > best + 0.01) { best = hz; bi = (int)i; }
+        }
+    }
+    if (bi < 0) logf_("par/refresh: no display mode of %ux%u listed - left alone", d.BufferDesc.Width, d.BufferDesc.Height);
+    else if (best <= cur + 1.5) logf_("par/refresh: fullscreen %ux%u at %.0f Hz, the highest the screen has there (%.2f Hz)", d.BufferDesc.Width, d.BufferDesc.Height, cur, best);
+    else {
+        DXGI_MODE_DESC want = modes[bi];
+        if (cur < 30) { HeapFree(GetProcessHeap(), 0, modes); IDXGIOutput_Release(out); return 0; }
+        g_original_mode = d.BufferDesc;
+        g_original_mode.RefreshRate.Numerator = (UINT)cur;
+        g_original_mode.RefreshRate.Denominator = 1;
+        for (UINT j=0;j<n;++j) if (modes[j].Width==want.Width && modes[j].Height==want.Height &&
+            modes[j].RefreshRate.Denominator && (UINT)((double)modes[j].RefreshRate.Numerator/modes[j].RefreshRate.Denominator)==(UINT)cur) {
+            g_original_mode=modes[j]; break;
+        }
+        HRESULT hr = IDXGISwapChain_ResizeTarget(sc, &want);
+        if (SUCCEEDED(hr)) g_changed_sc=sc;
+        logf_("par/refresh: fullscreen %ux%u at %.0f Hz; asked for %.2f Hz (ResizeTarget -> %08lX)", d.BufferDesc.Width, d.BufferDesc.Height, cur, best, (unsigned long)hr);
+    }
+    if (modes) HeapFree(GetProcessHeap(), 0, modes);
+    IDXGIOutput_Release(out);
+    return 1;
+}
+
+// Change refresh only on the current fullscreen swap chain. Never retain a COM reference.
+static void cryo_refresh(IDXGISwapChain* sc, unsigned rate)
+{
+    if (!rate) {
+        if (g_changed_sc == sc) {
+            DXGI_SWAP_CHAIN_DESC d;
+            if (SUCCEEDED(IDXGISwapChain_GetDesc(sc,&d)) && !d.Windowed &&
+                d.BufferDesc.Width==g_original_mode.Width && d.BufferDesc.Height==g_original_mode.Height &&
+                d.BufferDesc.Format==g_original_mode.Format) {
+                HRESULT hr = IDXGISwapChain_ResizeTarget(sc,&g_original_mode);
+                logf_("par/refresh: restoring game refresh (%08lX)",(unsigned long)hr);
+            }
+        }
+        g_changed_sc=NULL; g_refresh_sc=NULL; g_refresh_frames=0;
+    } else if (sc != g_refresh_sc && ++g_refresh_frames >= 120) {
+        g_refresh_frames=0;
+        if (raise_refresh(sc)) g_refresh_sc=sc;
+    }
+}
+
 static HRESULT STDMETHODCALLTYPE hook_presentdxgi(void* self, UINT sync, UINT flags)
 {
     // DXGI_PRESENT_TEST only asks whether the window is occluded: nothing is shown and no frame passes.  Many games make one next to every real Present
@@ -172,7 +300,8 @@ static HRESULT STDMETHODCALLTYPE hook_presentdxgi(void* self, UINT sync, UINT fl
         if (!_InterlockedCompareExchange(&logged, 1, 0)) logf_("par/fps: the game makes DXGI_PRESENT_TEST presents (an occlusion check); they are not counted as frames");
         return bg_present_result(g_presentdxgi(self, sync, flags));
     }
-    if (par_ctl_frame((unsigned)(size_t)self)) {                              // a frame of the game's main window: the optional overlay is written into the back buffer right before the real Present
+    int main_frame = par_ctl_frame((unsigned)(size_t)self);
+    if (main_frame) {                              // a frame of the game's main window: the optional overlay is written into the back buffer right before the real Present
         par_metro_take_frame();
         __try {
             unsigned st = par_overlay_status();
@@ -189,7 +318,21 @@ static HRESULT STDMETHODCALLTYPE hook_presentdxgi(void* self, UINT sync, UINT fl
         __try { force_windowed((IDXGISwapChain*)self); }
         __except (EXCEPTION_EXECUTE_HANDLER) { logf_("par/window: exception %08lX - skipped", GetExceptionCode()); }
     }
-    return bg_present_result(g_presentdxgi(self, sync, flags));
+    unsigned rate=0;
+    if (main_frame) {
+        DXGI_SWAP_CHAIN_DESC d;
+        HWND window=NULL;
+        if (par_rate_request(g_ctl)==2 && SUCCEEDED(IDXGISwapChain_GetDesc((IDXGISwapChain*)self,&d))) window=d.OutputWindow;
+        rate=frame_limit(window);
+        g_ctl->rate_sync=sync+1;
+        if (g_refresh_on && g_ctl->game==PC_GAME_CRYO) {
+            __try { cryo_refresh((IDXGISwapChain*)self,rate); }
+            __except(EXCEPTION_EXECUTE_HANDLER) { g_refresh_on=0; logf_("par/refresh: change failed"); }
+        }
+    }
+    HRESULT result=g_presentdxgi(self,sync,flags);
+    if (main_frame && SUCCEEDED(result) && !(flags & DXGI_PRESENT_DO_NOT_WAIT)) frame_wait(rate);
+    return bg_present_result(result);
 }
 
 static int in_module(const char* mod, void* p)
@@ -312,10 +455,14 @@ static DWORD WINAPI fps_thread(LPVOID unused)
     for (;;) {
         Sleep(100);
         g_ctl->clock_ms = par_ctl_now_ms();
-        par_prof_poll(g_ctl->dir, par_is_283() || g_ctl->game == PC_GAME_ARKHAM_CITY ? 1 : g_ctl->game == PC_GAME_CRYO ? 2 : 0);   // 2.8.4 keeps the 2.8.3 scene slots (checked against the SDK headers)
+        par_live_tick(g_ctl);
+        par_prof_poll(g_ctl->dir, par_is_283() || g_ctl->game == PC_GAME_ARKHAM_CITY || g_ctl->game == PC_GAME_ALICE ? 1 : g_ctl->game == PC_GAME_CRYO ? 2 : 0);   // 2.8.4 keeps the 2.8.3 scene slots (checked against the SDK headers)
+        { extern void par_census_poll(const char* dir); par_census_poll(g_ctl->dir); }   // opt-in, read-only (par_census.cpp)
+        { extern void par_me_ownfluid_poll(void); par_me_ownfluid_poll(); }
         mafia_debris_poll();
         { extern void par_273_timing_poll(void); par_273_timing_poll(); }
         par_overlay_tick();                                              // re-renders the overlay card when it is due (does nothing while the overlay is off)
+        par_ctl_fps_log_poll();                                          // optional fps log line (PXPAR_FPS_LOG)
         if (g_nofps) continue;
         DWORD now = GetTickCount();
         if (!did9 && GetModuleHandleA("d3d9.dll")) {
@@ -369,12 +516,7 @@ static DWORD WINAPI key_thread(LPVOID unused)
         }
         was5 = k5; was6 = k6; wasp = kp;
         if (want >= 0 && want != current && !g_ctl->benchmark_mode_lock) {
-            // Same order as the panel (Modes.cs Writes): a request is never read as a stronger one halfway.
-            // BL2's Adaptive 60 FPS defaults to on in Enhanced and off in Pro Max (Modes.cs AdaptiveDefault); set before the request.
-            if (want >= 2 && g_ctl->game == PC_GAME_BL2) g_ctl->bl2_adaptive_mode = want == 2;
-            if (want == 3) { g_ctl->enabled = 1; g_ctl->effects_mode = 1; g_ctl->effects_promax = 1; }
-            else if (want == 2) { g_ctl->effects_promax = 0; g_ctl->enabled = 1; g_ctl->effects_mode = 1; }
-            else { g_ctl->effects_promax = 0; g_ctl->effects_mode = 0; g_ctl->enabled = want != 0; }
+            par_ctl_select_mode(g_ctl, want);
         }
         if (ko && !waso) par_overlay_toggle();
         if (kf && !wasf) par_overlay_cycle();
@@ -393,13 +535,30 @@ void par_fps_start(void)
     g_ctl->fps_state |= 128u; // Configurable shortcuts also supported with par_nokeys.txt present.
     par_sound_init();
     {
+        char path[MAX_PATH*2], v[32]; unsigned value;
+        snprintf(path,sizeof path,"%sunhobblex_fps.txt",g_ctl->dir);
+        FILE* file=fopen(path,"r");
+        g_ctl->rate_policy=1;
+        if (file) {
+            if (fscanf(file,"UX1 %u",&value)==1 && par_rate_valid(value & ~2048u)) g_ctl->rate_policy=value;
+            fclose(file);
+        }
+        DWORD n=GetEnvironmentVariableA("PXPAR_FRAME_BENCH",v,sizeof v);
+        if (n && n<sizeof v && sscanf(v,"%u",&value)==1 &&
+            (value==8192 || par_rate_valid(value ^ 4096u))) g_ctl->rate_bench=value;
+        g_timer_allowed=!(GetEnvironmentVariableA("PXPAR_TIMER1",v,sizeof v)==1 && v[0]=='0');
+        g_ctl->rate_schema=1;
+    }
+    {
         char limit[16]; DWORD n = GetEnvironmentVariableA("PXPAR_MAFIA_FPS_LIMIT", limit, sizeof(limit));
         unsigned fps = n && n < sizeof(limit) ? (unsigned)atoi(limit) : 0;
+        g_mafia_launcher = n > 0;
         if (fps >= 30 && fps <= 240) {
             g_mafia_fps_limit = fps;
             logf_("par/fps: Mafia-only launcher frame limit requested: %u FPS (sleeping wait)", fps);
         }
     }
+    { char v[8]; DWORD n = GetEnvironmentVariableA("PXPAR_REFRESH", v, sizeof(v)); g_refresh_on = !(n == 1 && v[0] == '0'); if (!g_refresh_on) logf_("par/refresh: Cryostasis fullscreen refresh left to the game (PXPAR_REFRESH=0)"); }
     par_overlay_init(g_ctl->dir);                                         // optional overlay: par_overlay.txt / PXPAR_OVERLAY / F8
     {   // escape hatch: an empty file "par_nofps.txt" next to the loader switches the Present hooks off (the physics hook is unaffected)
         char p[MAX_PATH * 2]; snprintf(p, sizeof(p), "%spar_nofps.txt", g_ctl->dir);

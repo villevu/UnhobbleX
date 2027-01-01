@@ -15,6 +15,7 @@
 #define PARCTL_HIST      512
 #define PARCTL_FRAMES    2048
 #define PARCTL_SIZE      32768
+#define PARCTL_OWNFX_STEPS 256              // ParCtl.ownfx_steps: as many steps as the overlay's chart can show
 
 #define PC_GAME_NONE     0
 #define PC_GAME_METRO    1
@@ -24,6 +25,7 @@
 #define PC_GAME_CRYO     5
 #define PC_GAME_MAFIA    6
 #define PC_GAME_ARKHAM_CITY 7     // Batman: Arkham City (par_bl2.c collision and SPH)
+#define PC_GAME_ALICE    8          // Alice: Madness Returns (par_bl2.c collision and SPH on its Arkham City-like core; docs/ALICE_MADNESS_RETURNS_AUDIT.md)
 
 #define PC_FLAG_PAR      1                  // step ran in parallel
 #define PC_FLAG_SMALL    2                  // hook on, but too little work: ran serially
@@ -55,9 +57,18 @@
 #define PC_PROC_REQ_CPU     1u
 #define PC_PROC_REQ_GPU     2u
 
+// ParCtl.ownfx_state (0x15C): the unified physics core, UnhobbleX's own fluid (ux_fluid_host.inl).
+#define PC_OWNFX_ARMED      1u               // installed in this run (its switch was on at some point)
+#define PC_OWNFX_STOPPED    2u               // switched itself off after an error: every fluid is the core's for the rest of the run
+#define PC_OWNFX_WANTED     4u               // its switch is on now (the environment, or the panel's checkbox)
+#define PC_OWNFX_ACTIVE     8u               // fluids the game creates now become UnhobbleX's (the mode is selected and the switch is on)
+
 // ParCtl.overlay_mode / overlay_status (0xB8 / 0xBC), ParCtl.overlay_pos (0x138) and the PC_OVL_* codes: par_overlay_state.h
 
 typedef struct ParHist { float ms; unsigned flags; } ParHist;
+// One step of the unified core (every fluid of a scene, from one simulate to the fetch that lands it): its duration, and hist_total as it was when the step landed,
+// which places it among the PhysX steps of ParCtl.hist.
+typedef struct ParOwnStep { float ms; unsigned at; } ParOwnStep;
 // The original bit 0 remains readable by v4 clients. Bit 31 marks per-frame mode metadata.
 #define PC_FRAME_MODE_INFO 0x80000000u
 typedef struct ParFrame { float ms; unsigned t_ms; unsigned flags; } ParFrame;   // bit0 enabled, bits1-3 requested mode (4 = GPU), bits4-5 effects_status, bits8-13 threads
@@ -99,12 +110,29 @@ typedef struct ParCtl {
     // no adaptation), so every PC does the same physics work.  Borderlands 2's own adaptive switch stays bl2_adaptive_mode.
     unsigned budget_schema, budget_mode, budget_fixed, budget_fps, budget_bench;
     volatile unsigned benchmark_mode_lock;                                          // 0x154  inhibit manual mode changes while the panel records a fixed-mode run
-    unsigned char reserved[0x200 - 0x158];
+    // 0x158: who simulates the game's particle fluids (loader -> UI), for the games with a unified-core adapter (Borderlands 2, Last Light; ux_fluid_host.inl
+    // publish_who).  ownfx_schema 1 = these fields are read; 0 = a loader without them, or a game or core without an adapter.  Counts are fluids and particles now:
+    // ours = simulated by UnhobbleX; handed = handed to the PhysX core because the mode was left, they return when it comes back; outside = the core's until the game
+    // releases them (created outside the mode or with the switch off, or handed over for good); always = kinds the adapter never takes; moving = changing hands now.
+    unsigned ownfx_schema, ownfx_state;                                             // 0x158, 0x15C: PC_OWNFX_* bits
+    unsigned ownfx_ours, ownfx_ours_particles;                                      // 0x160
+    unsigned ownfx_handed, ownfx_handed_particles;                                  // 0x168
+    unsigned ownfx_outside, ownfx_outside_particles;                                // 0x170
+    unsigned ownfx_always, ownfx_moving;                                            // 0x178
+    // 0x180: what the unified core has cost so far, in microseconds (running totals that wrap; a reader takes differences): its code on the game's thread (in simulate
+    // and after fetchResults, the wait for its steps included), and its steps on the helper threads.  The overlay divides by the frames shown meanwhile.
+    unsigned ownfx_thread_us, ownfx_work_us;                                        // 0x180
+    unsigned ownfx_steps_total;                                                     // 0x188  steps written to ownfx_steps (a ring, below)
+    // 0x18C. One atomic word per policy. Benchmark overrides never change the saved preference.
+    unsigned rate_schema;
+    volatile unsigned rate_policy, rate_bench, rate_applied, rate_engine, rate_sync;
+    unsigned char reserved[0x200 - 0x1A4];
     ParHist hist[PARCTL_HIST];                                                      // 0x200 .. 0x1200
     char dir[260];                                                                  // 0x1200  directory of the loader (for "save as default")
     unsigned char reserved2[0x1400 - 0x1200 - 260];
     unsigned fps_src, frames_total, clock_ms, fps_state;                            // 0x1400  state bit0: Direct3D 9 Present hooked, bit1: DXGI Present hooked, bit2: a hook attempt failed, bit3: par_nofps.txt, bit4: par_nokeys.txt (in-game hotkeys off), bit5: native F7, bit6: F7 on/off + F8 full; see par_fps.c
     ParFrame frames[PARCTL_FRAMES];                                                 // 0x1410  ring of frame times (Present to Present)
+    ParOwnStep ownfx_steps[PARCTL_OWNFX_STEPS];                                     // 0x7410  the unified core's last steps, for the overlay's step chart (the panel's chart and the Benchmarks page read hist alone)
 } ParCtl;
 
 extern ParCtl* g_ctl;                       // never NULL after par_ctl_init (private block if the mapping fails)
@@ -112,7 +140,7 @@ static __inline int par_ctl_offers_promax(unsigned game) { return game == PC_GAM
 static __inline int par_ctl_offers_enhanced(const ParCtl* c)     // as the panel's ModeView.OffersEnhanced: some games only while their effects bridge is ready or active
 {
     return c->game == PC_GAME_BL2 || c->game == PC_GAME_MIRRORS ||
-           ((c->game == PC_GAME_MAFIA || c->game == PC_GAME_METRO || c->game == PC_GAME_ARKHAM || c->game == PC_GAME_ARKHAM_CITY || c->game == PC_GAME_CRYO) && (c->effects_status == 1 || c->effects_status == 2));
+           ((c->game == PC_GAME_MAFIA || c->game == PC_GAME_METRO || c->game == PC_GAME_ARKHAM || c->game == PC_GAME_ARKHAM_CITY || c->game == PC_GAME_CRYO || c->game == PC_GAME_ALICE) && (c->effects_status == 1 || c->effects_status == 2));
 }
 // The cloth effort budget in force: a fixed percent (40..100), or 0 = adaptive toward par_budget_fps.  A benchmark's lock wins over the panel's choice.
 static __inline unsigned par_budget_fixed(const ParCtl* c)
@@ -131,6 +159,57 @@ static __inline int par_ctl_mode_level(const ParCtl* c)          // the selected
     return par_ctl_offers_promax(c->game) && c->effects_promax == 1 ? 3 : 2;
 }
 
+// For validated requests from the hotkeys and live controls. Keep the panel's
+// write order and BL2 Adaptive 60 defaults (Modes.cs).
+static __inline void par_ctl_select_mode(ParCtl* c, int want)
+{
+    if (want >= 2 && c->game == PC_GAME_BL2) c->bl2_adaptive_mode = want == 2;
+    if (want == 3) { c->enabled = 1; c->effects_mode = 1; c->effects_promax = 1; }
+    else if (want == 2) { c->effects_promax = 0; c->enabled = 1; c->effects_mode = 1; }
+    else { c->effects_promax = 0; c->effects_mode = 0; c->enabled = want != 0; }
+}
+
+// 0 game default, 1 unlimited, 2 display refresh, 30..1000 FPS. Bit 11 includes Original and Exact.
+// A benchmark uses bit 12 with a forced limit, or bit 13 alone to follow normal mode settings.
+static __inline int par_rate_valid(unsigned n) { return n <= 2 || (n >= 30 && n <= 1000); }
+static __inline unsigned par_rate_request(const ParCtl* c)
+{
+    unsigned bench = c->rate_bench, policy = c->rate_policy;
+    int level = par_ctl_mode_level(c);
+    if (level < 0) return 0;
+    if ((bench & 4096u) && par_rate_valid(bench ^ 4096u)) return bench ^ 4096u;
+    if (!(policy & 2048u) && level != 2 && level != 3) return 0;
+    return par_rate_valid(policy & ~2048u) ? policy & ~2048u : 0;
+}
+// On a validated UE3 game-thread callback, temporarily clear just bSmoothFrameRate.
+// Preserve unrelated flags and never set a bit that was originally clear.
+typedef struct ParSmoothing { unsigned* field; unsigned mask, saved; } ParSmoothing;
+static __inline void par_smoothing_set(ParCtl* c, ParSmoothing* s, unsigned* field, unsigned mask)
+{
+    if (s->field && s->field != field) return;
+    if (!par_rate_request(c)) {
+        if (s->field) *s->field |= s->saved;
+        s->field = NULL; c->rate_engine = 0;
+    } else if (field && mask && !(mask & (mask-1))) {
+        if (!s->field) { s->field = field; s->mask = mask; s->saved = *field & mask; }
+        *field &= ~s->mask;
+        c->rate_engine = 1;
+    }
+}
+
+// Alice's engine limit is a number, not a flag. Raise the stock 31 while a policy is in force and no map is loading; a limit someone else set stays theirs.
+#define PAR_ALICE_STOCK 31.0f
+#define PAR_ALICE_LIMIT 144.0f
+static __inline void par_limit_set(ParCtl* c, float* saved, volatile float* limit, int loading)
+{
+    int want = par_rate_request(c) != 0;
+    if (*saved && *limit != PAR_ALICE_LIMIT) *saved = 0;                        // changed behind our back
+    if (*saved && (!want || loading)) { *limit = *saved; *saved = 0; }
+    else if (!*saved && want && !loading && *limit == PAR_ALICE_STOCK) { *saved = *limit; *limit = PAR_ALICE_LIMIT; }
+    c->rate_engine = want && (*saved || (loading && *limit == PAR_ALICE_STOCK)) ? 1 : 0;
+}
+void par_alice_rate_tick(void);
+
 void par_ctl_init(int enabled, int threads, int log_stats, const char* dir);
 void par_cfg_watch(ParCtl* c);              // call once per physics step: applies an edited physx_par.txt (threads, on/off) without a restart
 void par_ctl_set_game(unsigned game);       // also sets hook_ok
@@ -139,6 +218,12 @@ void par_ctl_mark_working(void);                                                
 void par_ctl_last_parallel(unsigned packets, unsigned particles, unsigned tasks, unsigned woken,
                            double wall_ms, double work_ms, double maxthr_ms, double pred_ms, int threads);
 void par_ctl_fluid(unsigned method, unsigned flags);                            // createFluid statistics
+void par_ctl_fps_log_poll(void);                                                 // optional frame-rate log line (PXPAR_FPS_LOG seconds), polled by par_fps.c
+// Slow-frame log (PXPAR_SLOW_FRAME_MS = 5-500, with PXPAR_FPS_LOG): physics time per presented frame. Wrapping microsecond counters, added to by
+// par_prof.c (time the game spends in NxScene::fetchResults, blocking calls counted) and par_280.c (the 2.8.0 collision stage); par_ctl_frame
+// snapshots them at every frame of the game's window, and the fps log line reports their averages and the slowest frames.
+extern volatile LONG g_frm_fetch_us, g_frm_fetches, g_frm_coll_us, g_frm_coll_calls;
+int par_slow_frame_ms(void);                                                     // 0 = off
 int par_ctl_frame(unsigned key);                                               // one frame presented (key = present window); called from par_fps.c.  Returns 1 when it was a frame of the game's main window (recorded in the ring)
 unsigned par_ctl_now_ms(void);                                               // ms since the control block was created (clock of ParFrame.t_ms)
 void par_fps_start(void);                                                       // par_fps.c: background thread that hooks Present

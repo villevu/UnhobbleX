@@ -37,9 +37,23 @@ function Find-UnhobbleXGameDirectory {
             $entry=Get-ItemProperty -LiteralPath ($key+$definition[3]) -ErrorAction SilentlyContinue
             if($entry.InstallLocation){$candidates.Add([IO.Path]::Combine($entry.InstallLocation,$definition[1]))}
         }
-        foreach($list in @('UnhobbleX\folders.txt','FixPhysx\folders.txt')){
-            $path=Join-Path ([Environment]::GetFolderPath('ApplicationData')) $list
-            if(Test-Path -LiteralPath $path){foreach($folder in Get-Content -LiteralPath $path){if($folder.Trim()){$candidates.Add($folder.Trim())}}}
+        # the panel's own list (it publishes its data folder in UNHOBBLEX_DATA; a source checkout keeps it beside tools\UnhobbleX\UnhobbleX.exe),
+        # then the AppData lists of versions before 2026-12-10
+        $lists=@()
+        if($env:UNHOBBLEX_DATA -and [IO.Path]::IsPathRooted($env:UNHOBBLEX_DATA)){
+            $lists+=Join-Path ([IO.Path]::GetFullPath($env:UNHOBBLEX_DATA)) 'folders.txt'
+        } else {
+            $root=Split-Path -Parent $PSScriptRoot
+            if((Split-Path -Leaf $root) -eq 'UnhobbleX-files'){
+                $lists+=Join-Path (Split-Path -Parent $root) 'UnhobbleX-data\folders.txt'
+            } else {
+                $lists+=Join-Path $PSScriptRoot 'UnhobbleX\UnhobbleX-data\folders.txt'
+                $lists+=Join-Path $root 'dist\UnhobbleX-data\folders.txt'
+            }
+        }
+        foreach($list in @('UnhobbleX\folders.txt','FixPhysx\folders.txt')){$lists+=Join-Path ([Environment]::GetFolderPath('ApplicationData')) $list}
+        foreach($path in $lists){
+            if(Test-Path -LiteralPath $path){foreach($folder in Get-Content -LiteralPath $path -Encoding UTF8){if($folder.Trim()){$candidates.Add($folder.Trim())}}}
         }
         $programFiles=[Environment]::GetFolderPath('ProgramFilesX86')
         if($programFiles){$roots.Add((Join-Path $programFiles 'Steam'))}

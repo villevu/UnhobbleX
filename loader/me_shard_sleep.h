@@ -362,6 +362,13 @@ static void me_sleep_report(void)
         me_sleep.observed,me_sleep.supported,me_sleep.stable,me_sleep.eligible,me_sleep.slept,me_sleep.probes,me_sleep.wakes,me_sleep.guarded);
 }
 
+// par_273_coll.c's triangle skip, installed after this hook: its loop (same arguments as 0x1B9970) takes the native loop's place behind the hook.
+int par_280_me_triangles_via(void* loop)
+{
+    if (!me_sleep_enabled) return 0;
+    me_triangle_collide = (MeTriangleCollide)loop;
+    return 1;
+}
 static int site_is(unsigned char* base, unsigned site, unsigned target);
 static void retarget(unsigned char* base, unsigned site, void* to);
 static void me_sleep_install(unsigned char* base)

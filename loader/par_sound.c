@@ -8,6 +8,27 @@ static HMODULE g_sound_module;
 static int g_sound_last=-1,g_sound_pending=-1,g_sound_muted=0,g_sound_playing=0;
 static DWORD g_sound_since;
 
+// A cue is for the player watching the game. A process with no visible window of its own (a test fixture, a server) has
+// nobody to hear one, and there starting Windows' audio can be the last thing the process does: the exit ends the audio
+// threads halfway, the first audio DLL to detach then waits on a lock of a dead thread, and Windows ends the process at
+// once, before this loader writes its exit report (about 1 short fixture run in 200, 2026-12-17). Only reads window
+// state: nothing here sends a message, so a hung window cannot stall the cue thread.
+static BOOL CALLBACK sound_window_of_ours(HWND window,LPARAM found)
+{
+    DWORD pid=0;
+    if(IsWindowVisible(window) && window!=GetConsoleWindow() && GetWindowThreadProcessId(window,&pid) && pid==GetCurrentProcessId()) {
+        *(int*)found=1;return FALSE;
+    }
+    return TRUE;
+}
+
+static int par_sound_audience(void)
+{
+    int found=0;
+    EnumWindows(sound_window_of_ours,(LPARAM)&found);
+    return found;
+}
+
 static void par_sound_poll(DWORD now)
 {
     int muted=g_ctl->sound_muted!=0;
@@ -24,7 +45,7 @@ static void par_sound_poll(DWORD now)
     if(mode!=g_sound_pending) {g_sound_pending=mode;g_sound_since=now;return;}
     if(mode==g_sound_last || (DWORD)(now-g_sound_since)<45)return;
     g_sound_last=mode;
-    if(!muted) {
+    if(!muted && par_sound_audience()) {   // without a window the change passes silently, and is not replayed when one appears
         // A newer cue replaces the earlier one; no queue and no fallback beep.
         // Pro Max (3) shares the Enhanced cue.
         g_sound_playing=PlaySoundA(MAKEINTRESOURCEA(101+(mode<2?mode:2)),g_sound_module,SND_RESOURCE|SND_ASYNC|SND_NODEFAULT)!=0;

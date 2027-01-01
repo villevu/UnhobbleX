@@ -33,6 +33,9 @@ C_ASSERT(offsetof(OvlFrame, ms) == offsetof(ParFrame, ms));
 C_ASSERT(offsetof(OvlFrame, t_ms) == offsetof(ParFrame, t_ms));
 C_ASSERT(offsetof(OvlFrame, flags) == offsetof(ParFrame, flags));
 C_ASSERT(OVL_KEY_PREV == PK_PREV && OVL_KEY_DETAILS == PK_DETAILS && OVL_KEY_TOGGLE == PK_TOGGLE && OVL_KEY_MOVE == PK_POSITION && OVL_KEY_RISE == PK_RISE && OVL_KEY_CANCEL == PK_CANCEL && OVL_KEY_RIGHT == PK_RIGHT && OVL_KEY_COUNT == PK_COUNT);
+C_ASSERT(sizeof(OvlStep) == sizeof(ParHist) && offsetof(OvlStep, word) == offsetof(ParHist, flags) && sizeof(OvlStep) == sizeof(ParOwnStep) && offsetof(OvlStep, word) == offsetof(ParOwnStep, at));
+C_ASSERT(OVL_STEP_PAR == PC_FLAG_PAR && OVL_STEP_SMALL == PC_FLAG_SMALL && OVL_STEP_OFF == PC_FLAG_OFF && OVL_FULL_STEPS == PARCTL_OWNFX_STEPS);
+C_ASSERT(OVL_FXS_ARMED == PC_OWNFX_ARMED && OVL_FXS_STOPPED == PC_OWNFX_STOPPED && OVL_FXS_WANTED == PC_OWNFX_WANTED && OVL_FXS_ACTIVE == PC_OWNFX_ACTIVE);
 C_ASSERT(OVL_GAME_METRO == PC_GAME_METRO && OVL_GAME_BL2 == PC_GAME_BL2 && OVL_GAME_ARKHAM == PC_GAME_ARKHAM && OVL_GAME_MIRRORS == PC_GAME_MIRRORS && OVL_GAME_CRYO == PC_GAME_CRYO && OVL_GAME_MAFIA == PC_GAME_MAFIA && OVL_GAME_ARKHAM_CITY == PC_GAME_ARKHAM_CITY);
 
 // ================================================================================================ configuration
@@ -193,6 +196,34 @@ static void popup_info(const ParCtl* c, OvlPopup* p)
     p->budget_fixed = (int)par_budget_fixed(c); p->budget_fps = (int)par_budget_fps(c); p->budget_bench = c->budget_bench != 0;
     p->keys_disabled = (c->fps_state & 16u) != 0;
     read_keys(&p->keys, p->keys_disabled);
+    p->fx_state = 0; p->fx_ours_n = p->fx_ours = p->fx_physx_n = p->fx_physx = 0; p->fx_kept = 0;
+    if (c->ownfx_schema == 1) {                                               // the unified core's own report (ux_fluid_host.inl publish_who)
+        p->fx_state = (int)c->ownfx_state; p->fx_ours_n = c->ownfx_ours; p->fx_ours = c->ownfx_ours_particles;
+        p->fx_physx_n = c->ownfx_handed + c->ownfx_outside; p->fx_physx = c->ownfx_handed_particles + c->ownfx_outside_particles; p->fx_kept = c->ownfx_outside != 0;
+    }
+}
+
+// Who simulates the particle effects, for the card's third row: said only in UnhobbleX+ and Max with the unified core on and working.
+static int fx_who(const ParCtl* c)
+{
+    int level = par_ctl_mode_level(c); unsigned on = PC_OWNFX_ARMED | PC_OWNFX_WANTED;
+    if (c->ownfx_schema != 1 || (c->ownfx_state & (on | PC_OWNFX_STOPPED)) != on || (level != 2 && level != 3)) return 0;
+    if (c->ownfx_handed + c->ownfx_outside) return OVL_FX_PHYSX;
+    return c->ownfx_ours ? OVL_FX_UNIFIED : 0;
+}
+// The unified core's time per presented frame over the last second: on the game's thread (wall) and on its helper threads (work).  -1: not known (yet).
+static void fx_per_frame(const ParCtl* c, double* wall_pf, double* work_pf)
+{
+    static DWORD snap_t; static unsigned snap_wall, snap_work, snap_frames; static int have; static double wall = -1.0, work = -1.0;
+    DWORD now = GetTickCount(); unsigned w = c->ownfx_thread_us, k = c->ownfx_work_us, frames = c->frames_total;
+    if (c->ownfx_schema != 1 || !(c->ownfx_state & PC_OWNFX_ARMED)) { have = 0; wall = work = -1.0; }
+    else if (!have) { have = 1; snap_t = now; snap_wall = w; snap_work = k; snap_frames = frames; }
+    else if ((DWORD)(now - snap_t) >= 1000) {
+        unsigned f = frames - snap_frames;                                    // (the totals wrap; the differences do not care)
+        if (f) { wall = (double)(w - snap_wall) / 1000.0 / (double)f; work = (double)(k - snap_work) / 1000.0 / (double)f; } else wall = work = -1.0;
+        snap_t = now; snap_wall = w; snap_work = k; snap_frames = frames;
+    }
+    *wall_pf = wall; *work_pf = work;
 }
 
 static ULONGLONG ft64(FILETIME f) { return ((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime; }
@@ -262,13 +293,13 @@ static int physx_per_frame(const ParCtl* c, double* wall_pf, double* work_pf)
     return known;
 }
 
-// The last physics steps from the control block's ring (ParCtl.hist), oldest first.  The slots the loader may be writing right now are left out.
+// The last physics steps, oldest first: PhysX's from the control block's ring (ParCtl.hist) and the unified core's (ParCtl.ownfx_steps), in the order they happened
+// (ovl_merge_steps).  The slots the loader may be writing right now are left out.
 static int read_steps(const ParCtl* c, float* ms, unsigned char* fl, int max)
 {
-    unsigned total = *(volatile unsigned*)&c->hist_total; int n = (int)(total < PARCTL_HIST - 16 ? total : PARCTL_HIST - 16);
-    if (n > max) n = max;
-    for (int i = 0; i < n; ++i) { const ParHist* h = &c->hist[(total - (unsigned)n + (unsigned)i) % PARCTL_HIST]; ms[i] = h->ms; fl[i] = (unsigned char)(h->flags & 3u); }
-    return n;
+    unsigned tp = *(volatile unsigned*)&c->hist_total, tu = c->ownfx_schema == 1 ? *(volatile unsigned*)&c->ownfx_steps_total : 0;
+    int np = (int)(tp < PARCTL_HIST - 16 ? tp : PARCTL_HIST - 16), nu = (int)(tu < PARCTL_OWNFX_STEPS - 8 ? tu : PARCTL_OWNFX_STEPS - 8);
+    return ovl_merge_steps((const OvlStep*)c->hist, tp, PARCTL_HIST, np, (const OvlStep*)c->ownfx_steps, tu, PARCTL_OWNFX_STEPS, nu, ms, fl, max);
 }
 
 static float current_scale(void)
@@ -295,6 +326,11 @@ static void sample(const ParCtl* c, int full)
     in->keys_disabled = (c->fps_state & 16u) != 0;
     read_keys(&in->keys, in->keys_disabled);
     if (!in->hook_ok || !physx_per_frame(c, &in->physx_ms, &g_work_pf)) { in->physx_ms = -1.0; g_work_pf = -1.0; }
+    {   // the unified core: who runs the effects, and its own time (the strip's cargo counts its steps too)
+        double fx_work = -1.0; fx_per_frame(c, &in->fx_ms, &fx_work);
+        in->fx_who = in->hook_ok ? fx_who(c) : 0;
+        if (in->fx_who && fx_work >= 0.0) g_work_pf = (g_work_pf >= 0.0 ? g_work_pf : 0.0) + fx_work;
+    }
     sample_cpu(&in->cpu_total, &in->cpu_game);
     g_ncores = sample_cores(g_cores);                                          // (the simple card shows the busiest one)
     in->cpu_top = -1.0;
@@ -347,15 +383,12 @@ void par_overlay_tick(void)
     if (full) {                                                                 // the strip's clock runs on real time between renders
         double fps = g_in.st.valid ? g_in.st.fps_now : 0.0, fms = g_in.st.valid ? g_in.st.frame_ms : 0.0;
         int thr = g_in.enabled ? (g_in.threads > 2 ? g_in.threads : 2) : 1;
-        ovl_haul_step(&g_haul, g_haul.primed ? (now - g_haul_t) / 1000.0 : 0.0, fps, g_work_pf, fms > 0.0 && g_in.physx_ms >= 0.0 ? g_in.physx_ms / fms : -1.0, thr);
+        double phys = g_in.fx_who && g_in.fx_ms >= 0.0 ? (g_in.physx_ms >= 0.0 ? g_in.physx_ms : 0.0) + g_in.fx_ms : g_in.physx_ms;   // as the card's third row counts it
+        ovl_haul_step(&g_haul, g_haul.primed ? (now - g_haul_t) / 1000.0 : 0.0, fps, g_work_pf, fms > 0.0 && phys >= 0.0 ? phys / fms : -1.0, thr);
         g_haul_t = now;
         memset(&fu, 0, sizeof(fu));
         fu.in = g_in; popup_info(c, &fu.mode); fu.cpu = g_cores; fu.cpu_n = g_ncores; fu.step_ms = g_step_ms; fu.step_flags = g_step_fl; fu.step_n = g_nsteps;
         fu.haul = &g_haul; fu.threads = thr; fu.load_ms = g_work_pf;
-        {   // the threads that really pulled: the last parallel step's woken helpers plus the game's thread, if parallel steps are most of the recent ones (else one)
-            int par = 0, ser = 0; for (int i = g_nsteps > 60 ? g_nsteps - 60 : 0; i < g_nsteps; ++i) { if (g_step_fl[i] == OVL_STEP_PAR) ++par; else ++ser; }
-            fu.workers = !g_in.enabled ? 1 : par > 0 && par >= ser ? (int)c->last_woken + 1 : 1;
-        }
         ovl_render_full(NULL, 0, &fu, sc, &cw, &ch);
     } else {
         g_haul.primed = 0;

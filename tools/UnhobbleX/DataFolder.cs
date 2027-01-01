@@ -19,6 +19,9 @@ namespace UnhobbleX
         static string Override { get { string v = Environment.GetEnvironmentVariable(Variable); return !string.IsNullOrEmpty(v) && Path.IsPathRooted(v) ? Path.GetFullPath(v) : null; } }
         internal static string Root { get { return root ?? (root = Override ?? Path.Combine(ExeFolder, Name)); } }
         internal static string In(params string[] parts) { return Path.Combine(Root, Path.Combine(parts)); }
+        // UNHOBBLEX_GAMES_READ_ONLY=1 (tests, tools/test_gate.py): the panel copies nothing into game folders by itself. A test panel with a scratch
+        // data folder would otherwise give the real set-up games its scratch keys and own-effects switch, or delete theirs.
+        internal static bool GamesReadOnly { get { return Environment.GetEnvironmentVariable("UNHOBBLEX_GAMES_READ_ONLY") == "1"; } }
 
         // Run from inside a ZIP, Windows and archivers unpack the exe into the temp folder, and everything saved there is lost later.
         internal static bool InTemp(string folder)

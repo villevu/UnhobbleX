@@ -10,12 +10,19 @@
     [switch]$CarpetTest,
     [switch]$Flyby,
     [ValidateSet('off','exact','enhanced','promax')][string]$StartMode='enhanced',
+    [ValidateRange(0,32)][int]$VirtualDesktop=0,   # 1..n: windowed runs open on that virtual desktop (the loader moves the window, par_bg.c)
+    [ValidateRange(0,1000)][int]$MaxFps=0,         # 0: the game's own limit (MaxSmoothedFrameRate=62); else this limit for the run, restored afterwards
+    [ValidateRange(1,32)][int]$Threads=8,          # PhysX collision threads (PXPAR), the physics thread included
+    [ValidateRange(0,500)][int]$SlowFrameMs=0,     # diagnostics: physics time per frame and the frames over this many ms in the fps log (PXPAR_SLOW_FRAME_MS, 5-500)
+    [switch]$ClothProbe,
+    [switch]$ClothThreads,                         # developer test: ME's cloth on the thread pool (PXPAR_ME_CLOTH; not proven bit-identical yet)                           # diagnostics: time ME's cloth step per phase and per cloth (PXPAR_ME_CLOTH_PROBE, me_cloth_probe.h)
+    [ValidateRange(0,10000)][int]$BurstTestMs=0,   # test: in Pro Max a punch glass burst every this many ms without input (PXPAR_ME_BURST_TEST, 250-10000)
     [string]$RestoreOnly
 )
 $UxRoot=if((Split-Path $PSScriptRoot -Leaf) -eq 'scripts'){Split-Path $PSScriptRoot}else{$PSScriptRoot}   # repo root in the source tree; the extracted copy keeps everything flat
 $ErrorActionPreference='Stop'
 . (Join-Path $UxRoot 'tools\SceneDisplay.ps1')
-$display=Get-UnhobbleXSceneDisplay -Mode $DisplayMode -Width $(if($PSBoundParameters.ContainsKey('Width')){$Width}else{0}) -Height $(if($PSBoundParameters.ContainsKey('Height')){$Height}else{0})
+$display=Get-UnhobbleXSceneDisplay -Mode $DisplayMode -Width $(if($PSBoundParameters.ContainsKey('Width')){$Width}else{0}) -Height $(if($PSBoundParameters.ContainsKey('Height')){$Height}else{0}) -VirtualDesktop $VirtualDesktop
 $Width=$display.Width;$Height=$display.Height
 . (Join-Path $UxRoot 'tools\GamePaths.ps1')
 if(-not $GameDirectory){$GameDirectory=Find-UnhobbleXGameDirectory -Game ME}
@@ -76,21 +83,30 @@ if(-not (Test-Path -LiteralPath $exe)){throw "Mirror's Edge not found at $exe. P
 if(-not (Test-Path -LiteralPath $source)){throw 'Build loader\build.bat first.'}
 if((Hash $exe) -ne 'A0F653B63B299D5D3899B8B4FA6E4D47EEB390BF26B1F020710482EABFE297F0'){throw 'This preview supports only the inspected Mirror''s Edge executable.'}
 if(-not (Test-Path -LiteralPath $glassSource)){throw "Original glass package missing: $glassSource"}
-# The quick launch starts the game straight at the checkpoint. The downloads leave it out (antivirus heuristics flag its in-memory edit of the
-# game's start-up code) and a player may add it back; without it the game starts at its main menu and the player loads the checkpoint.
 $quickLaunch=Join-Path $UxRoot 'tools\me_quick_launch.ps1'
 $quick=Test-Path -LiteralPath $quickLaunch
 $checkpoints=@{'factory_p?LoadCheckpoint=Pursuit_chase'='Pirandello Kruger, checkpoint E';'Stormdrain_p?LoadCheckpoint=Container'='Jacknife, checkpoint B';'cranes_p?LoadCheckpoint=SP03_Office_01'='Heat, checkpoint B';'convoy_p?LoadCheckpoint=Atrium_soft_cp'='Kate, checkpoint E';'Scraper_p?LoadCheckpoint=Server_room'='The Shard, checkpoint F'}
 $checkpoint=if($checkpoints.ContainsKey($Map)){$checkpoints[$Map]}else{$Map}
-if($Flyby -and -not $quick){throw 'The Mirror''s Edge flyby needs the optional quick launch (tools\me_quick_launch.ps1), which the download leaves out. See the README''s Extras section.'}
+if($Flyby -and !$PSBoundParameters.ContainsKey('Map')){$Map='escape_p?LoadCheckpoint=ChaseFlyby?Causeevent=startflyby'}
+$tdEngine=Join-Path $documents 'TdGame\Config\TdEngine.ini'
+$iniStart=!$quick -and (Test-Path -LiteralPath $tdEngine -PathType Leaf) -and (
+    ($Flyby -and $Map -eq 'escape_p?LoadCheckpoint=ChaseFlyby?Causeevent=startflyby') -or (!$Flyby -and $checkpoints.ContainsKey($Map)))
+if($Flyby -and !$quick -and !$iniStart){throw 'Use the standard flyby route and start the game normally once to create TdEngine.ini.'}
 if($DryRun -and $Flyby){Write-Output "Validated Mirror's Edge flyby: $Map; mode $StartMode; $($display.Label); launcher limit $Seconds seconds."; return}
-if($DryRun){Write-Output "Validated executable. Preview starts $StartMode (CarpetTest selects Pro Max when starting Enhanced). Enhanced: threaded CPU PhysX with stock effects. Pro Max: $Bursts glass emitters per action, 350ms cooldown, held punches, the 120-degree sweep and no-clip flight. $Seconds seconds; ${Width}x${Height} window; $(if($quick){$Map}else{"main menu, then load $checkpoint"}); protected restoration including private package."; return}
+if($DryRun){Write-Output "Validated executable. Preview starts $StartMode (CarpetTest selects Pro Max when starting Enhanced). Enhanced: threaded CPU PhysX with stock effects. Pro Max: $Bursts glass emitters per action, 350ms cooldown, held punches, the 120-degree sweep and no-clip flight. $Seconds seconds; ${Width}x${Height} window; $(if($quick -or $iniStart){$Map}else{"main menu, then load $checkpoint"}); protected restoration including private package."; return}
 $run=Join-Path $(if(Test-Path -LiteralPath (Join-Path $UxRoot 'minisim')){Join-Path $UxRoot 'minisim\results'}else{Join-Path $(if($env:UNHOBBLEX_DATA){$env:UNHOBBLEX_DATA}else{Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'UnhobbleX'}) 'results'}) ((Get-Date -Format 'yyyyMMdd-HHmmss')+'-me-mode3')
 New-Item -ItemType Directory -Path (Join-Path $run 'backups') -Force | Out-Null
 $glassGenerated=Join-Path $run 'PXPar_ImpactEffects.upk'
 try{& (Join-Path $UxRoot 'tools\me_glass_asset.ps1') -Source $glassSource -Output $glassGenerated | Out-Null}
 catch{throw "Private glass package generation failed; game files unchanged. $($_.Exception.Message)"}
 $paths=@($loader,(Join-Path $gameRoot 'physx_loader.log'),(Join-Path $gameRoot 'par_allow280.txt'),$glassTarget)
+# The stock flyby stops at 54 s of its 90-second camera path and quits (tools\me_flyby_full.ps1). For the run, a copy of its level with the
+# whole path replaces the installed one, which is backed up and restored with the other files; the game still quits at the end.
+$flybyLevel=Join-Path $cookedRoot 'Maps\SP01\Escape_R1_Spt.me1'; $flybyGenerated=Join-Path $run 'flyby\Escape_R1_Spt.me1'; $fullFlyby=$false
+if($Flyby){
+    try{& (Join-Path $UxRoot 'tools\me_flyby_full.ps1') -Source $flybyLevel -Output $flybyGenerated | Out-Null; $fullFlyby=$true; $paths+=$flybyLevel}
+    catch{Write-Output "Full-length flyby unavailable, the game's own 54-second flyby runs: $($_.Exception.Message)"}
+}
 if(Test-Path -LiteralPath $documents){$paths+=@(Get-ChildItem -LiteralPath $documents -File -Recurse | ForEach-Object FullName)}
 $files=@(); $index=0
 foreach($path in $paths){
@@ -103,7 +119,6 @@ foreach($path in $paths){
 $environment=@{}; $process=$null
 try {
     # Fullscreen: the highest graphics settings (SceneDisplay.ps1) in TdEngine.ini; the personal files backed up above are restored on exit.
-    $tdEngine=Join-Path $documents 'TdGame\Config\TdEngine.ini'
     if(Test-Path -LiteralPath $tdEngine){
         $graphics=[ordered]@{}
         if(-not $display.Windowed){
@@ -114,8 +129,20 @@ try {
             if(!$graphics.Contains('SystemSettings')){$graphics['SystemSettings']=[ordered]@{}}
             $graphics['SystemSettings']['PhysXEnhanced']='True'
         }
+        if($env:PXPAR_FRAME_BENCH -match '^\d{4}$' -and ([int]$env:PXPAR_FRAME_BENCH -band 4096) -and ([int]$env:PXPAR_FRAME_BENCH -band 1023)){
+            # A common benchmark override is known before the first PlayerTick.
+            $graphics['Engine.GameEngine']=[ordered]@{bSmoothFrameRate='FALSE'}
+        } elseif($MaxFps -gt 0){
+            # The game smooths to at most MaxSmoothedFrameRate (62 by default); measurement runs raise it to see what limits the frame beyond that.
+            $graphics['Engine.GameEngine']=[ordered]@{bSmoothFrameRate='TRUE';MaxSmoothedFrameRate=[string]$MaxFps}
+            Write-Output "Frame limit for this run: $MaxFps fps (yours is restored afterwards)."
+        }
         if(-not $quick){
-            # Without the quick launch the game gets no launch arguments: the window size and fullscreen come from these settings for this run.
+            if($iniStart){
+                $graphics['URL']=[ordered]@{Map=$Map;LocalMap=$Map}
+                # Keep the startup movie out of the panel's timed benchmark window.
+                $graphics['FullScreenMovie']=[ordered]@{StartupMovies=''}
+            }
             if(!$graphics.Contains('SystemSettings')){$graphics['SystemSettings']=[ordered]@{}}
             $graphics['SystemSettings']['ResX']=[string]$Width; $graphics['SystemSettings']['ResY']=[string]$Height
             $graphics['SystemSettings']['Fullscreen']=if($display.Windowed){'False'}else{'True'}
@@ -134,14 +161,28 @@ try {
         }
         if($graphics.Count){Set-UnhobbleXIniFile $tdEngine $graphics}
     }
-    foreach($key in @('PXPAR_ALLOW280','PXPAR_ME_EFFECTS','PXPAR_ME_BURSTS','PXPAR_ME_CARPET_TEST','PXPAR_ME_PRIVATE_GLASS','PXPAR_ME_START_MODE','PXPAR')){$environment[$key]=[Environment]::GetEnvironmentVariable($key,'Process')}
-    $env:PXPAR_ALLOW280='1'; $env:PXPAR_ME_EFFECTS='1'; $env:PXPAR_ME_BURSTS=[string]$Bursts; $env:PXPAR='8'
+    foreach($key in @('PXPAR_FRAME_BENCH','PXPAR_ALLOW280','PXPAR_ME_EFFECTS','PXPAR_ME_BURSTS','PXPAR_ME_CARPET_TEST','PXPAR_ME_PRIVATE_GLASS','PXPAR_ME_START_MODE','PXPAR','PXPAR_FPS_LOG','PXPAR_ME_BURST_TEST','PXPAR_SLOW_FRAME_MS','PXPAR_ME_CLOTH_PROBE','PXPAR_ME_CLOTH','PXPAR_SCENE_WINDOWED','PXPAR_SCENE_FREE_MOUSE','PXPAR_SCENE_DESKTOP')){$environment[$key]=[Environment]::GetEnvironmentVariable($key,'Process')}
+    if ($MaxFps -gt 0 -and !$env:PXPAR_FRAME_BENCH) {
+        # Explicit measurement runs use the INI limit above even in Plus and Max.
+        $env:PXPAR_FRAME_BENCH='4096'
+    }
+    $env:PXPAR_ALLOW280='1'; $env:PXPAR_ME_EFFECTS='1'; $env:PXPAR_ME_BURSTS=[string]$Bursts; $env:PXPAR=[string]$Threads; $env:PXPAR_FPS_LOG='5'   # fps every 5 s in physx_loader.log, Off included (par_ctl.c)
+    if($display.VirtualDesktopId){
+        # Another virtual desktop: the loader keeps the unfocused game running (told it is active) and moves its window there, behind other windows.
+        $env:PXPAR_SCENE_WINDOWED='1'; $env:PXPAR_SCENE_FREE_MOUSE='1'; $env:PXPAR_SCENE_DESKTOP=$display.VirtualDesktopId
+        Write-Output "The game opens on virtual desktop $VirtualDesktop."
+    }
     $env:PXPAR_ME_CARPET_TEST=if($CarpetTest){'1'}else{'0'}
+    $env:PXPAR_ME_BURST_TEST=if($BurstTestMs){[string]$BurstTestMs}else{$null}
+    $env:PXPAR_SLOW_FRAME_MS=if($SlowFrameMs){[string]$SlowFrameMs}else{$null}
+    $env:PXPAR_ME_CLOTH_PROBE=if($ClothProbe){'1'}else{$null}
+    $env:PXPAR_ME_CLOTH=if($ClothThreads){'1'}else{$null}
     $env:PXPAR_ME_PRIVATE_GLASS='1'
     if($CarpetTest -and $StartMode -eq 'enhanced'){$StartMode='promax'}   # flight is Pro Max only
     $env:PXPAR_ME_START_MODE=$StartMode
     Copy-Item -LiteralPath $glassGenerated -Destination $glassTarget -Force
     Copy-Item -LiteralPath $source -Destination $loader -Force
+    if($fullFlyby){Copy-Item -LiteralPath $flybyGenerated -Destination $flybyLevel -Force; Write-Output 'Full-length flyby: 90 seconds (the game''s own cuts it at 54); the original level file is restored afterwards.'}
     Write-Output "Starting $StartMode. Enhanced uses threaded CPU PhysX with stock effects. Pro Max adds $Bursts glass emitters on punches, barges and takeoffs, plus concrete and sparks on punches. Every eleventh punch uses $($Bursts*5) glass emitters across a 120-degree sweep."
     Write-Output 'Pro Max uses a private glass pool (3500 particles / 450 reserve) and raises the emitter component limit to 512. The private package is restored/removed on exit.'
     Write-Output 'Pro Max only: hold Space 1 second for no-clip flight with collision-capable PhysX gas below Faith if supported. WASD steer, Space rise, C descend, Shift 4x speed; Ctrl cancels after 2 seconds. Release Space before re-entering. Returning to Enhanced, Exact or Off restores normal movement.'
@@ -154,8 +195,12 @@ try {
         try{$gameProcessId=& $quickLaunch -Exe $exe -Url $Map -Width $Width -Height $Height -Fullscreen:(!$display.Windowed)}
         catch{throw "Protected quick launch failed. $($_.Exception.Message)"}
     }else{
-        Write-Output "Mirror's Edge starts at its main menu (the optional quick launch is not installed). Load $checkpoint from Chapters; your save must have reached that chapter."
-        if($limit -gt 0){$limit+=120; Write-Output "The time limit includes 2 extra minutes for the menus: $limit seconds."}
+        if($iniStart){
+            Write-Output "Starting $Map directly. TdEngine.ini will be restored on exit."
+        }else{
+            Write-Output "Load $checkpoint from Chapters. Your save must have reached that chapter."
+            if($limit -gt 0){$limit+=120}
+        }
         $gameProcessId=(Start-Process -FilePath $exe -WorkingDirectory $gameRoot -PassThru).Id
     }
     $process=Get-Process -Id ([int]$gameProcessId)
@@ -214,6 +259,7 @@ try {
             flight_fog_schemas_ready=($captured -match 'par/me/fog: follow/deactivate schemas ready');
             flight_fog_collision_verified=($captured -match 'par/me/fog: PhysX modules=[1-9][0-9]* static-collision=enabled');
             exception_logged=($captured -match 'EXCEPTION|bridge disabled after exception|event validation failed');
+            flyby_full_length=$fullFlyby;
             note='Component counts do not establish visible particle counts or visual acceptance.'} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'report.json')
     }
     } catch {

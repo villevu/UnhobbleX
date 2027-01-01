@@ -40,6 +40,26 @@ namespace UnhobbleX
             toggle.Text="Open behind other windows"; toggle.Checked=false;
             tips.SetToolTip(toggle,"Start windowed scenes behind other apps without taking keyboard focus. Off by default: the game opens in front. Applies to the next launch. Fullscreen opens normally. Video recording needs the game visible and turns this option off.");
         }
+        // Virtual desktops in Task View order: Explorer keeps their IDs, 16 bytes each, in VirtualDesktopIDs; CurrentVirtualDesktop is the one shown.
+        public static void FillVirtualDesktops(ComboBox picker) {
+            int keep = picker.SelectedItem is DesktopChoice ? ((DesktopChoice)picker.SelectedItem).Number : 0;
+            byte[] ids = null, current = null;
+            try { using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops")) {
+                if (key != null) { ids = key.GetValue("VirtualDesktopIDs") as byte[]; current = key.GetValue("CurrentVirtualDesktop") as byte[]; } } } catch { }
+            picker.Items.Clear(); picker.Items.Add(new DesktopChoice { Number = 0, Text = "This desktop" });
+            int count = ids == null ? 0 : ids.Length / 16;
+            for (int i = 0; i < count; i++) {
+                bool shown = current != null && current.Length == 16 && Enumerable.Range(0, 16).All(b => ids[i * 16 + b] == current[b]);
+                if (!shown) picker.Items.Add(new DesktopChoice { Number = i + 1, Text = "Desktop " + (i + 1) });
+            }
+            picker.SelectedIndex = Math.Max(0, picker.Items.Cast<DesktopChoice>().ToList().FindIndex(d => d.Number == keep));
+        }
+        public sealed class DesktopChoice { public int Number; public string Text; public override string ToString() { return Text; } }
+        public static void ConfigureVirtualDesktop(Label label, ComboBox picker, ReadableToolTip tips) {
+            FillVirtualDesktops(picker); picker.DropDown += delegate { FillVirtualDesktops(picker); };
+            tips.SetToolTip(picker, "Open a windowed scene on another virtual desktop (Task View, Win+Tab), so it runs while you keep working on this one. The game opens there without taking focus and keeps running at full speed; switch to that desktop to watch it. Add desktops in Task View.");
+            tips.SetToolTip(label, tips.GetToolTip(picker));
+        }
         public static void ConfigureDisplay(ComboBox picker, ReadableToolTip tips) {
             foreach(string mode in DisplayModes)picker.Items.Add(DisplayName(mode)); picker.SelectedIndex=0;
             tips.SetToolTip(picker,"Windowed tests start with the mouse free. Click inside the game to capture it. Press Esc or switch away to release it. Fullscreen uses the main monitor's desktop resolution and normal mouse capture. It defaults to the game's highest graphics settings, including anti-aliasing. Original display and graphics settings are restored after the test.");
@@ -83,17 +103,18 @@ namespace UnhobbleX
         const string TakesFolder = @"scripts\takes";
         // The files a scene or game setup script may use, in the layout of UnhobbleX-files (and the source tree).
         static readonly string[] SceneFiles = { "SceneCatalog.json", @"loader\PhysXLoader.dll", @"tools\SceneDisplay.ps1", @"tools\GamePaths.ps1",
-            @"tools\PhysXCallCapture.cs", @"tools\me_glass_asset.ps1",
+            @"tools\PhysXCallCapture.cs", @"tools\me_glass_asset.ps1", @"tools\me_flyby_full.ps1",
             @"scripts\FixPhysx_SceneLauncher.ps1", @"scripts\ArkhamGOTY_Benchmark_Direct_TEST.ps1", @"scripts\ArkhamCity_Benchmark.ps1",
-            @"scripts\BL2_StressScene.ps1", @"scripts\BL2_EnableEnhanced.ps1", @"scripts\Cryo_TestScene.ps1", @"scripts\Mafia2_TestMode3.ps1",
+            @"scripts\BL2_StressScene.ps1", @"scripts\BL2_EnableEnhanced.ps1", @"scripts\Cryo_TestScene.ps1", @"scripts\Alice_TestScene.ps1", @"scripts\Mafia2_TestMode3.ps1",
             @"scripts\Metro_TestScene.ps1", @"scripts\ME_EnableEnhanced.ps1", @"scripts\ME_TestMode3.ps1" };
-        // The Mirror's Edge quick launch starts the game straight at a checkpoint by editing its start-up code in memory, which antivirus
-        // heuristics flag, so the downloads leave it out (REPOSITORY_ONLY in tools/release.py). A player can add it back from the repository:
-        // without it the Mirror's Edge scenes start at the main menu and the flyby benchmark is unavailable.
+        // The packaged launcher uses the game configuration after the first normal launch.
+        // A private development checkout's quick launcher can also start scenes without it; it isn't published (PRIVATE_ONLY in tools/release.py).
+
         internal const string MeQuickLaunchFile = @"tools\me_quick_launch.ps1";
         static readonly string[] OptionalSceneFiles = { MeQuickLaunchFile };
         internal static bool HasMeQuickLaunch { get { string root = AppFiles.Root; return root != null && File.Exists(Path.Combine(root, MeQuickLaunchFile)); } }
-        internal const string MeQuickLaunchNote = "The flyby needs the optional Mirror's Edge quick launch, which the download leaves out. Save tools\\me_quick_launch.ps1 from the UnhobbleX repository into the UnhobbleX-files\\tools folder (README, Extras), then press Refresh.";
+        internal static bool CanStartMirrorScene { get { return HasMeQuickLaunch || File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), @"EA Games\Mirror's Edge\TdGame\Config\TdEngine.ini")); } }
+        internal const string MeQuickLaunchNote = "Start Mirror's Edge normally once to create TdEngine.ini, close the game, then press Refresh.";
 
         // The scene scripts run from UnhobbleX-files (see AppFiles) where they are. They run with this process's rights, so an elevated panel
         // first copies them to a folder that only administrators can write: an unelevated program of the same user could otherwise swap a
@@ -180,6 +201,25 @@ namespace UnhobbleX
 
         static string PowerShellPath { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe"); } }
 
+        // Every script the panel runs starts here. A panel opened from PowerShell 7 inherits its module folders (PSModulePath), and Windows PowerShell
+        // then has no Get-FileHash. Without the variable, Windows PowerShell uses its own folders.
+        static ProcessStartInfo PowerShellStart(string args)
+        {
+            Environment.SetEnvironmentVariable("PSModulePath", null);
+            return new ProcessStartInfo(PowerShellPath, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        }
+
+        // The script's own message is the first thing PowerShell writes for an error; the "At line ..." position block after it is for us, not the player.
+        // PowerShell cuts a long message into pieces of the console's width, in the middle of words: put them together again.
+        static string ErrorMessage(string error)
+        {
+            var lines = error.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None).SkipWhile(l => l.Trim().Length == 0).ToArray();
+            if (lines.Length == 0) return null;
+            int width = lines.Max(l => l.Length), last = 0;
+            while (lines[last].Length == width && last + 1 < lines.Length && !lines[last + 1].StartsWith("At ") && !lines[last + 1].StartsWith("+ ")) last++;
+            return string.Concat(lines.Take(last + 1)).Trim();
+        }
+
         public static void ConfigureEnhanced(GameInfo game, bool remove)
         {
             RunEnhancedSetup(game, remove, false);
@@ -193,16 +233,11 @@ namespace UnhobbleX
         static void RunEnhancedSetup(GameInfo game, bool remove, bool dryRun)
         {
             string script = Path.Combine(Path.GetDirectoryName(LauncherScript()), game.Def.AppId == 17410 ? "ME_EnableEnhanced.ps1" : "BL2_EnableEnhanced.ps1");
-            var info = new ProcessStartInfo(PowerShellPath, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(script) + " -GameDirectory " + Quote(game.Dir) + (remove ? " -Remove" : "") + (dryRun ? " -DryRun" : "")) {
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
-            };
+            var info = PowerShellStart("-NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(script) + " -GameDirectory " + Quote(game.Dir) + (remove ? " -Remove" : "") + (dryRun ? " -DryRun" : ""));
             using (var p = Process.Start(info)) {
                 string output = p.StandardOutput.ReadToEnd(), error = p.StandardError.ReadToEnd();
                 p.WaitForExit();
-                // The script's own message is the first line PowerShell writes for an error; the "At line ..." position block after it is for us, not the player.
-                string first = null;
-                foreach (string line in error.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)) if (line.Trim().Length > 0) { first = line.Trim(); break; }
-                if (p.ExitCode != 0) throw new IOException(first ?? output.Trim());
+                if (p.ExitCode != 0) throw new IOException(ErrorMessage(error) ?? output.Trim());
             }
         }
 
@@ -212,7 +247,7 @@ namespace UnhobbleX
             return "\"" + value.TrimEnd('\\') + "\"";
         }
 
-        public static Process Start(TestScene scene, GameInfo game, int seconds, DataReceivedEventHandler output, string hookMode = "all", int previousLauncherPid = 0, string previousCleanupReceipt = null, string cleanupReceipt = null, string displayMode = "window1080", bool backgroundLaunch = false, string take = null, string segmentStopFile = null, string metroSsaa = null)
+        public static Process Start(TestScene scene, GameInfo game, int seconds, DataReceivedEventHandler output, string hookMode = "all", int previousLauncherPid = 0, string previousCleanupReceipt = null, string cleanupReceipt = null, string displayMode = "window1080", bool backgroundLaunch = false, string take = null, string segmentStopFile = null, string metroSsaa = null, int virtualDesktop = 0, int frameBenchmark = 0)
         {
             var preset = take == null ? null : Takes().FirstOrDefault(t => t.Resource == take);
             if(preset != null && !string.IsNullOrEmpty(preset.ModeSchedule)) hookMode = "enhanced";
@@ -224,6 +259,7 @@ namespace UnhobbleX
             if(Array.IndexOf(DisplayModes,displayMode)<0)throw new ArgumentException("Unknown display mode");
             args += " -DisplayMode " + displayMode;
             if(backgroundLaunch && displayMode!="fullscreen")args+=" -BackgroundLaunch";
+            if(virtualDesktop>0 && displayMode!="fullscreen")args+=" -VirtualDesktop "+virtualDesktop;   // the loader moves the game window there
             if (metroSsaa != null) args += " -MetroSsaa " + Quote(metroSsaa);
             if (previousLauncherPid > 0) args += " -PreviousLauncherPid " + previousLauncherPid + " -PreviousCleanupReceipt " + Quote(previousCleanupReceipt);
             if (cleanupReceipt != null) args += " -CleanupReceipt " + Quote(cleanupReceipt);
@@ -232,9 +268,8 @@ namespace UnhobbleX
                 if (!take.StartsWith("Take.") || take.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) throw new ArgumentException("Invalid take");
                 args += " -ReplayTrack " + Quote(Path.Combine(Path.GetDirectoryName(script), "takes", take.Substring(5))) + " -ReplayModes " + hookMode;
             }
-            var p = new Process { StartInfo = new ProcessStartInfo(PowerShellPath, args) {
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
-            } };
+            var p = new Process { StartInfo = PowerShellStart(args) };
+            if(frameBenchmark!=0)p.StartInfo.EnvironmentVariables["PXPAR_FRAME_BENCH"]=frameBenchmark.ToString();
             p.OutputDataReceived += output; p.ErrorDataReceived += output;
             try { p.Start(); p.BeginOutputReadLine(); p.BeginErrorReadLine(); return p; }
             catch { p.Dispose(); throw; }
@@ -436,6 +471,8 @@ namespace UnhobbleX
         readonly Label metroSsaaLabel = new Label { Text = "SSAA", Visible = false };
         readonly ComboBox metroSsaaPicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "SSAA", Visible = false };
         readonly CheckBox backgroundLaunch = new CheckBox();
+        readonly Label desktopLabel = new Label { Text = "Run on" };
+        readonly ComboBox desktopPicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Run on virtual desktop" };
         readonly ListBox scenePicker = new SteadyListBox { IntegralHeight = false };
         readonly Button launch = new Button(), refresh = new Button();
         readonly NumericUpDown duration = new NumericUpDown { Minimum = 10, Maximum = 3600, Value = 70 };
@@ -505,12 +542,15 @@ namespace UnhobbleX
             metroSsaaPicker.SelectedIndexChanged += delegate { UpdateSelection(); };
             SceneLauncher.ConfigureBackgroundLaunch(backgroundLaunch,tips);
             backgroundLaunch.CheckedChanged+=delegate{UpdateSelection();};
+            SceneLauncher.ConfigureVirtualDesktop(desktopLabel,desktopPicker,tips);
+            desktopPicker.SelectedIndexChanged+=delegate{UpdateSelection();};
             gpuNote.Links.Clear();
             tips.SetToolTip(gpuChip, "Where PhysX runs for these scenes. Click for details.");
             displayPicker.SelectedIndexChanged+=delegate{UpdateSelection();};
-            Controls.Add(content); content.Controls.AddRange(new Control[] { title, restoreNote, path, details, status, options, gamePicker, scenePicker, launch, refresh, duration, autoClose, modeLabel, modePicker, displayLabel, displayPicker, metroSsaaLabel, metroSsaaPicker, backgroundLaunch, gpuNote, gpuChip, setupNote });
+            Controls.Add(content); content.Controls.AddRange(new Control[] { title, restoreNote, path, details, status, options, gamePicker, scenePicker, launch, refresh, desktopLabel, desktopPicker, duration, autoClose, modeLabel, modePicker, displayLabel, displayPicker, metroSsaaLabel, metroSsaaPicker, backgroundLaunch, gpuNote, gpuChip, setupNote });
             modePicker.Items.AddRange(new object[] { "Original PhysX", "Collision only (diagnostic)", "UnhobbleX (collision + SPH)", "UnhobbleX+ (experimental)" }); modePicker.SelectedIndex = 2;
             catalog = SceneLauncher.Catalog();
+            gamePicker.Items.Add(new Choice { Game = "Alice", Name = "Alice: Madness Returns", AppId = 19680 });   // needs MadnessPatch: its physics fix and console
             gamePicker.Items.Add(new Choice { Game = "Arkham", Name = "Batman: Arkham Asylum GOTY", AppId = 35140 });
             gamePicker.Items.Add(new Choice { Game = "ArkhamCity", Name = "Batman: Arkham City GOTY", AppId = 200260 });
             gamePicker.Items.Add(new Choice { Game = "BL2", Name = "Borderlands 2", AppId = 49520 });
@@ -520,6 +560,7 @@ namespace UnhobbleX
             gamePicker.Items.Add(new Choice { Game = "Metro2033", Name = "Metro 2033", AppId = 43110 });
             gamePicker.Items.Add(new Choice { Game = "MetroLL", Name = "Metro: Last Light", AppId = 43160 });
             gamePicker.Items.Add(new Choice { Game = "Cryo", Name = "Cryostasis Tech Demo", AppId = 0 });   // not on Steam: Games / install, Add a game folder
+            gamePicker.Items.Add(new Choice { Game = "CryoFull", Name = "Cryostasis", AppId = 0 });             // GOG, or a disc install added in Games / install
             GameListDrawing.Use(gamePicker);
             gamePicker.DropDownWidth = Math.Max(gamePicker.DropDownWidth, GameListDrawing.Width(gamePicker, gamePicker.Items.Cast<Choice>().Select(c => c.Name)));
             gamePicker.DrawItem += delegate(object sender, DrawItemEventArgs e) { if (e.Index >= 0) { var c = (Choice)gamePicker.Items[e.Index]; GameListDrawing.Draw(gamePicker, e, c.Name, Missing(c)); } };
@@ -560,13 +601,14 @@ namespace UnhobbleX
         bool Missing(Choice c)
         {
             if (!scanned) return false;
-            foreach (var g in found) if (g.Def.AppId == c.AppId && !string.IsNullOrEmpty(g.Dir)) return false;
+            foreach (var g in found) if (Installer.IsSceneGame(g.Def, c.AppId, c.Game) && !string.IsNullOrEmpty(g.Dir)) return false;
             return true;
         }
         Choice SelectedGame { get { return gamePicker.SelectedItem as Choice; } }
+        internal const string NeedsMadnessPatch = "Alice's test scenes need MadnessPatch, a free community patch. Open Games / install, choose MadnessPatch next to Alice, extract the download into the game folder, then press Refresh here.";
         GameInfo InstalledGame
         {
-            get { if (SelectedGame != null) foreach (var g in found) if (g.Def.AppId == SelectedGame.AppId) return g; return null; }
+            get { if (SelectedGame != null) foreach (var g in found) if (Installer.IsSceneGame(g.Def, SelectedGame.AppId, SelectedGame.Game)) return g; return null; }
         }
 
         public void RefreshGames()
@@ -608,13 +650,14 @@ namespace UnhobbleX
         void UpdateSelection()
         {
             if (refreshing) return;
-            backgroundLaunch.Enabled=displayPicker.SelectedIndex!=2;
+            backgroundLaunch.Enabled=desktopPicker.Enabled=desktopLabel.Enabled=displayPicker.SelectedIndex!=2;
             var scene = scenePicker.SelectedItem as TestScene; var g = InstalledGame;
             bool supportsSsaa = SceneLauncher.SupportsMetroSsaa(scene);
             metroSsaaLabel.Visible = metroSsaaPicker.Visible = supportsSsaa;
             path.Text = g == null || g.Dir == null ? "Game not found. Locate it in Games / install, then press Refresh." : g.Dir;
-            bool meQuick = scene == null || scene.Game != "ME" || SceneLauncher.HasMeQuickLaunch;
-            launch.Enabled = scene != null && g != null && g.Dir != null && !launchPending
+            bool meQuick = scene == null || scene.Game != "ME" || SceneLauncher.CanStartMirrorScene;
+            bool needsPatch = scene != null && scene.Game == "Alice" && g != null && g.PatchFps == -1;   // the scene script refuses without it: its console and 30 Hz physics
+            launch.Enabled = scene != null && g != null && g.Dir != null && !launchPending && !needsPatch
                 && (runner == null || (runnerAppId == g.Def.AppId && g.Running)) && (meQuick || scene.Kind != "MEFlyby");
             launch.Text = runner != null && !launchPending && (g == null || !g.Running) ? "Finishing scene…"
                 : launchPending ? "Starting scene…" : g != null && g.Running ? "Restart into selected scene" : "Launch selected scene";
@@ -635,14 +678,22 @@ namespace UnhobbleX
             modeLabel.Visible = modePicker.Visible = stress && !gpuAvailable;
             if (!segment && scene.MinimumSeconds > 0 && duration.Value < scene.MinimumSeconds) duration.Value = scene.MinimumSeconds;
             details.Text = scene.Name + "\n\n" + (scene.Verified ? (stress ? "Validated automatic combat scene" : "Confirmed direct launch") : "Experimental scene / encounter state")
-                + "\n\n" + scene.Description + (scene.Game == "Cryo" ? "\n\n1920 × 1080 titled window at the top left of the main display\nCPU PhysX, starts in UnhobbleX (Your mode shortcuts or Live monitor switch modes)\nKeeps running while the panel has the focus\nconfig.cfg and the added files are restored when the demo closes" : scene.Game == "ME" ? "\n\n1280 × 720 window\nIntro/menu skipped\nStarts in UnhobbleX+ with threaded CPU PhysX and stock effects\nSelect UnhobbleX Max for extra glass on punches, barges and takeoffs, held punches, and the 120° sweep\nEnable and configure UnhobbleX Max flight in Live monitor > Extra settings > Keyboard shortcuts\nYour mode shortcuts or Live monitor switch modes\nOriginal loader, private package, saves and settings restored on exit" : "\n\n1920 × 1080 window\nStartup logos skipped\nShown without foreground activation\nControl panel stays beside the game");
+                + "\n\n" + scene.Description + (scene.Game == "Cryo" ? "\n\n1920 × 1080 titled window at the top left of the main display\nCPU PhysX, starts in UnhobbleX (Your mode shortcuts or Live monitor switch modes)\nKeeps running while the panel has the focus\nconfig.cfg and the added files are restored when the demo closes" : scene.Game == "CryoFull" && scene.Route == "normal" ? "\n\nWindow at the top left of the main display (always windowed)\nThe game's own start: main menu, your saves\nCPU PhysX, starts in UnhobbleX (Your mode shortcuts or Live monitor switch modes)\nKeeps running while the panel has the focus\nWindow settings are restored when the game closes" : scene.Game == "CryoFull" ? "\n\nWindow at the top left of the main display, shader model 4 for the run\nNew game in this area: no menu, no input\nCPU PhysX, starts in UnhobbleX (Your mode shortcuts or Live monitor switch modes)\nKeeps running while the panel has the focus\nconfig.cfg, init.cfg and your saves are restored when the game closes" : scene.Game == "ME" ? "\n\n1280 × 720 window\nIntro/menu skipped\nStarts in UnhobbleX+ with threaded CPU PhysX and stock effects\nSelect UnhobbleX Max for extra glass on punches, barges and takeoffs, held punches, and the 120° sweep\nEnable and configure UnhobbleX Max flight in Live monitor > Extra settings > Keyboard shortcuts\nYour mode shortcuts or Live monitor switch modes\nOriginal loader, private package, saves and settings restored on exit" : "\n\n1920 × 1080 window\nStartup logos skipped\nShown without foreground activation\nControl panel stays beside the game");
             if (scene.Kind == "MEFlyby") details.Text = scene.Name + "\n\n" + scene.Description + "\n\nNo input required.\n{display}";
             if (!meQuick) details.Text = scene.Kind == "MEFlyby" ? scene.Name + "\n\n" + scene.Description + "\n\n" + SceneLauncher.MeQuickLaunchNote
-                : details.Text.Replace("Intro/menu skipped", "Starts at the main menu: load this chapter and checkpoint from Chapters yourself (your save must have reached it). The optional quick launch starts it directly; see the README's Extras section");
+                : details.Text.Replace("Intro/menu skipped", "Starts at the main menu: load this chapter and checkpoint from Chapters yourself (your save must have reached it).");
             if (stress) details.Text += "\n\nSix automatic weapon phases with repeated grenades and enemy waves. Results include FPS and actual PhysX activity. Keep the game unpaused; no input is required.";
             if (scene.Game == "Metro2033" || scene.Game == "MetroLL") details.Text = scene.Name + "\n\n" + (scene.Verified ? "Confirmed direct launch" : "Experimental scene / encounter state") + "\n\n" + scene.Description
                 + "\n\n1920 × 1080 window, Advanced PhysX on\nStarts in UnhobbleX (Live monitor switches modes)\nA safe-mode question after a forced close is answered No\nuser.cfg and saves (auto_save, chapter files) are restored when the game closes";
-            if (mafia) details.Text = scene.Name + "\n\n" + scene.Description + "\n\nUses your current APEX PhysX setting. Set it to Medium or High to exercise cloth and debris. Starts in UnhobbleX+; Your configured shortcuts switch modes. Adaptive cloth targets 60 FPS independently of the 240 FPS rendering cap.";
+            if (mafia) details.Text = scene.Name + "\n\n" + scene.Description + "\n\nUses your current APEX PhysX setting. Set it to Medium or High to exercise cloth and debris. Starts in UnhobbleX+; Your configured shortcuts switch modes. Adaptive cloth and the frame rate limit are independent.";
+            if (scene.Game == "Alice" && scene.Kind == "AlicePoint") details.Text = scene.Name + "\n\n" + scene.Description
+                + "\n\n1920 × 1080 window, PhysX High\nStarts in UnhobbleX (Live monitor switches modes)\nNo input needed: UnhobbleX goes through the menus itself and fires from the game's console, with God mode on (MadnessPatch must be installed)"
+                + "\nNeeds the saves of a profile that has finished the game (it has Chapter Select): put that CheckPoint folder's contents into UnhobbleX-data\\alice-chapter-select"
+                + "\nThe time limit counts from the first shot\nYour own saves, AliceEngine.ini, AliceInput.ini and MadnessPatch.ini are restored when the game closes";
+            else if (scene.Game == "Alice") details.Text = scene.Name + "\n\n" + scene.Description
+                + "\n\n1920 × 1080 window, PhysX High\nStarts in UnhobbleX (Live monitor switches modes)\nNo input needed: the game boots straight into the map, with no menu (MadnessPatch must be installed)"
+                + "\nThe time limit counts from the moment the map has loaded\nYour saves, AliceEngine.ini (its startup map included), AliceInput.ini and MadnessPatch.ini are restored when the game closes";
+            if (needsPatch) details.Text = scene.Name + "\n\n" + NeedsMadnessPatch + "\n\n" + scene.Description;
             if (scene.Game == "Arkham") details.Text += "\n\nWith the updated loader installed, select UnhobbleX+ in Live monitor for the experimental adaptive cloth budget (60 FPS target). Your configured shortcuts switch modes. Enable PhysX effects to exercise cloth. Fewer iterations can soften cloth or change tearing.";
             if (stress && modePicker.SelectedIndex == 3) details.Text += "\n\nUnhobbleX+ uses the original particle budgets with optimized goo physics. Simulation detail is reported in effects.json.";
             if (!stress && scene.Game == "BL2" && scene.Kind != "BL2Benchmark") details.Text += "\n\nTemporary equipped character: Chulainn unique SMG in slot 1 for purple-liquid ground tests; corrosive/fire/shock SMGs in slots 2–4; slag launcher/Flakker/Nukem and five grenade types in inventory. Quasar is equipped: its singularity pulls nearby particles before exploding. Pandemic remains in the backpack for green-fluid tests. Shoot enemies for blood and combat effects. Ammo/grenades replenish every second; god mode enabled.\nSelect Enhanced in Live monitor for enhanced liquid and impact effects.\nOriginal saves/settings are backed up and restored. The scene runs in the UnhobbleX loader; nothing is downloaded.";
@@ -652,11 +703,12 @@ namespace UnhobbleX
                 if (displayPicker.SelectedIndex == 2) displayText = "Fullscreen at desktop resolution, Very High graphics";
                 displayText += ", SSAA " + metroSsaaPicker.SelectedItem;
             }
+            if (scene.Game == "Alice") displayText = displayText.Replace("(anti-aliasing included)", "(anti-aliasing as you set it)");
             details.Text=details.Text.Replace("1920 × 1080 titled window at the top left of the main display","{display}").Replace("1280 × 720 window","{display}").Replace("1920 × 1080 window","{display}").Replace("{display}",displayText);
-            details.Text=details.Text.Replace("Shown without foreground activation\nControl panel stays beside the game",backgroundLaunch.Checked && displayPicker.SelectedIndex!=2?"Opens behind other windows without taking focus":"Opens in front");
+            details.Text=details.Text.Replace("Shown without foreground activation\nControl panel stays beside the game",displayPicker.SelectedIndex!=2 && desktopPicker.SelectedIndex>0?"Opens on "+desktopPicker.SelectedItem+" without taking focus; you stay on this desktop":backgroundLaunch.Checked && displayPicker.SelectedIndex!=2?"Opens behind other windows without taking focus":"Opens in front");
             if(displayPicker.SelectedIndex==2 && mafia)details.Text=details.Text.Replace("Uses your current APEX PhysX setting. Set it to Medium or High to exercise cloth and debris.","Fullscreen uses the highest graphics settings (anti-aliasing, 16× filtering, High shadows and detail, ambient occlusion) and APEX PhysX High; your profile is restored afterwards.");
             if(displayPicker.SelectedIndex==2)details.Text=details.Text.Replace("Shown without foreground activation\nControl panel stays beside the game","Normal fullscreen input and focus").Replace("Keeps running while the panel has the focus","Normal fullscreen input and focus");
-            else if(scene.Kind!="MEFlyby")details.Text+="\n\nMouse starts free. Click inside the game to capture it; Esc or switching away releases it. Esc also reaches the game's normal menu.";
+            else if(scene.Kind!="MEFlyby" && !needsPatch)details.Text+="\n\nMouse starts free. Click inside the game to capture it; Esc or switching away releases it. Esc also reaches the game's normal menu.";
             if (gpuAvailable) details.Text = details.Text.Replace("CPU PhysX, starts in UnhobbleX (Your mode shortcuts or Live monitor switch modes)", "GPU PhysX (the demo's hardware PhysX switch stays on)").Replace("Starts in UnhobbleX+; Your configured shortcuts switch modes. ", "").Replace("\nStarts in UnhobbleX (Live monitor switches modes)", "").Replace(" Your configured shortcuts switch modes.", "");
             if (gpuAvailable) details.Text = System.Text.RegularExpressions.Regex.Replace(details.Text, @"\n\nWith the updated loader installed[^\n]*", "").Replace("\nSelect UnhobbleX Max for extra glass on punches, barges and takeoffs, held punches, and the 120° sweep", "").Replace("\nEnable and configure UnhobbleX Max flight in Live monitor > Extra settings > Keyboard shortcuts", "").Replace("\nYour mode shortcuts or Live monitor switch modes", "").Replace("\nSelect Enhanced in Live monitor for enhanced liquid and impact effects.", "").Replace("Starts in UnhobbleX+ with threaded CPU PhysX and stock effects", "Starts with the game's own PhysX on the graphics card");
             LayoutPage();
@@ -698,6 +750,7 @@ namespace UnhobbleX
                     Place(metroSsaaLabel, rx, ry + 4, lw, 22); Place(metroSsaaPicker, fx, ry, Math.Min(112, fw), 28); ry += 34;
                 }
                 Place(backgroundLaunch, fx, ry, fw, 26); ry += 32;
+                Place(desktopLabel, rx, ry + 4, lw, 22); Place(desktopPicker, fx, ry, Math.Min(200, fw), 28); ry += 34;
                 if (gpuNote.Visible) { int nh = NoteHeight(rw); Place(gpuNote, rx, ry, rw, nh); ry += nh + 8; }
                 if (!segment) { Place(options, rx, ry + 3, lw, 22); Place(duration, fx, ry, 96, 26); Place(autoClose, fx + 108, ry, 120, 26); ry += 34; }
                 if (stressScene && !gpuAvailable) { Place(modeLabel, rx, ry + 4, lw, 22); Place(modePicker, fx, ry, Math.Min(300, fw), 28); ry += 36; }
@@ -733,6 +786,7 @@ namespace UnhobbleX
                     Place(metroSsaaLabel, 14, y + 4, 56, 22); Place(metroSsaaPicker, 72, y, 112, 28); y += 34;
                 }
                 Place(backgroundLaunch, 14, y, w - 28, 26); y += 34;
+                Place(desktopLabel, 14, y + 4, 70, 22); Place(desktopPicker, 88, y, Math.Min(200, w - 102), 28); y += 36;
                 if (gpuNote.Visible) { int nh = NoteHeight(w - 28); Place(gpuNote, 14, y, w - 28, nh); y += nh + 8; }
                 if (stressScene && !gpuAvailable) {
                     Place(modeLabel, 14, y + 4, Math.Min(228, w - 28), 22);
@@ -787,7 +841,8 @@ namespace UnhobbleX
                     }
                 }, gpuAvailable ? "gpu" : scene.Kind == "MEFlyby" ? "all" : (scene.Game == "ME" || scene.Game == "Mafia2" || scene.Game == "Mafia2Demo") ? "enhanced" : new[] { "off", "collision", "all", "enhanced" }[modePicker.SelectedIndex], previousPid, previousReceipt, nextReceipt,
                    SceneLauncher.DisplayModes[displayPicker.SelectedIndex], backgroundLaunch.Checked,
-                   metroSsaa: SceneLauncher.SupportsMetroSsaa(scene) ? (string)metroSsaaPicker.SelectedItem : null);
+                   metroSsaa: SceneLauncher.SupportsMetroSsaa(scene) ? (string)metroSsaaPicker.SelectedItem : null,
+                   virtualDesktop: desktopPicker.SelectedItem is SceneLauncher.DesktopChoice ? ((SceneLauncher.DesktopChoice)desktopPicker.SelectedItem).Number : 0);
                 runner = started; if(RunStateChanged!=null)RunStateChanged(this,EventArgs.Empty); runnerAppId = g.Def.AppId; cleanupReceipt = nextReceipt;
                 if (previous != null) previous.Dispose();
                 status.Text = "Starting " + scene.Name + " …"; status.ForeColor = Color.DimGray;

@@ -38,6 +38,9 @@ typedef struct SphBuild {
 } SphBuild;
 static const SphBuild sph_bl2 = { 0x0B2E07, 0x08FBB0, 0x08FBDB, 0x08F9E0, 0x08FB79, 0x08FA8D, 0x08EE00, 0x08FAC2, 0x08EB50, 0x2B8B88, 0x74 };
 static const SphBuild sph_city = { 0x0C21E7, 0x0A9BC0, 0x0A9BEB, 0x0A99F0, 0x0A9B89, 0x0A9A9D, 0x0A8E00, 0x0A9AD2, 0x0A8B60, 0x34B5D8, 0x6C };
+// Alice: Madness Returns: City's RVAs moved by -0x43720 (each call site checked to reach its target; the 26 x 0x50-byte neighbour table is City's
+// byte for byte).  docs/ALICE_MADNESS_RETURNS_AUDIT.md
+static const SphBuild sph_alice = { 0x07EAC7, 0x0664A0, 0x0664CB, 0x0662D0, 0x066469, 0x06637D, 0x0656E0, 0x0663B2, 0x065440, 0x34BAC8, 0x6C };
 #define NREC            26
 #define BBYTES          0x18A
 #define BSTRIDE         ((BBYTES + 15) & ~15)
@@ -54,6 +57,7 @@ typedef struct QCell { void* obj; void* cell; void* A; unsigned char* B; unsigne
 static void *g_real_cell, *g_real_pass, *g_real_p2, *g_real_tail;
 static const unsigned* g_tab;
 static int g_on, g_stats, g_want;
+static unsigned g_spin = 3000; static int g_yield = 0;   // a waiting thread's spins before it yields (PXPAR_SPHSPIN=n), and how (PXPAR_SPHYIELD=1: Sleep(0))
 static double g_freq_us = 1.0;
 
 static struct { int n; unsigned flag; QCell c[MAXQ]; unsigned char B[MAXQ][BSTRIDE]; } g_q;
@@ -98,7 +102,7 @@ static void run_tasks(SJob* j)
     for (;;) {
         LONG h = j->head; if (h >= j->n) break;
         LONG t = j->ready[h];
-        if (t < 0) { if (!i0.QuadPart) QueryPerformanceCounter(&i0); _mm_pause(); if (++spins > 3000) { SwitchToThread(); spins = 0; } continue; }
+        if (t < 0) { if (!i0.QuadPart) QueryPerformanceCounter(&i0); _mm_pause(); if (++spins > g_spin) { if (g_yield) Sleep(0); else SwitchToThread(); spins = 0; } continue; }
         if (i0.QuadPart) { LARGE_INTEGER i1; QueryPerformanceCounter(&i1); idle += i1.QuadPart - i0.QuadPart; i0.QuadPart = 0; }       // nothing ready: a running cell has to finish first
         if (_InterlockedCompareExchange(&j->head, h + 1, h) != h) continue;
         LARGE_INTEGER a, b; QueryPerformanceCounter(&a);
@@ -661,7 +665,7 @@ static __declspec(naked) void thunk_cell(void)                        // replace
 // ---- install
 void par_bl2_sph_install(unsigned char* base, int stats, int game)
 {
-    const SphBuild* b = game == PC_GAME_ARKHAM_CITY ? &sph_city : &sph_bl2;
+    const SphBuild* b = game == PC_GAME_ARKHAM_CITY ? &sph_city : game == PC_GAME_ALICE ? &sph_alice : &sph_bl2;
     char p[MAX_PATH * 2]; snprintf(p, sizeof(p), "%spar_nosph.txt", g_ctl->dir);
     if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES || (GetEnvironmentVariableA("PXPAR_NOSPH", p, 4) && p[0] == '1')) { logf_("par/sph: disabled (par_nosph.txt / PXPAR_NOSPH)"); return; }
     g_stats = stats; g_nosplit = 1;                                          // splitting a cell into per-list tasks is correct (hash-verified) but gained almost nothing: opt-in with PXPAR_SPHSPLIT=1
@@ -687,6 +691,8 @@ void par_bl2_sph_install(unsigned char* base, int stats, int game)
         snprintf(p, sizeof(p), "%spar_citysphtrace.txt", g_ctl->dir);
         g_city_trace = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
     }
+    { char e[16]; if (GetEnvironmentVariableA("PXPAR_SPHSPIN", e, sizeof e)) g_spin = (unsigned)atoi(e); if (GetEnvironmentVariableA("PXPAR_SPHYIELD", e, sizeof e)) g_yield = atoi(e);
+      if (g_spin != 3000 || g_yield) logf_("par/sph: waiting threads yield after %u spins (%s)", g_spin, g_yield ? "Sleep(0)" : "SwitchToThread"); }
     { char e[4]; if (GetEnvironmentVariableA("PXPAR_SPHSPLIT", e, 4) && e[0] == '1') { g_nosplit = 0; logf_("par/sph: task splitting ON (PXPAR_SPHSPLIT)"); } }
     { char marker[MAX_PATH * 2]; snprintf(marker, sizeof marker, "%spar_sphsplit.txt", g_ctl->dir);
       if (GetFileAttributesA(marker) != INVALID_FILE_ATTRIBUTES) { g_nosplit = 0; logf_("par/sph: task splitting ON (par_sphsplit.txt)"); } }

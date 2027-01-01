@@ -36,7 +36,14 @@ C_ASSERT(offsetof(ParCtl, physx_processor) == 0x13C);
 C_ASSERT(offsetof(ParCtl, budget_schema) == 0x140);
 C_ASSERT(offsetof(ParCtl, budget_bench) == 0x150);
 C_ASSERT(offsetof(ParCtl, benchmark_mode_lock) == 0x154);
+C_ASSERT(offsetof(ParCtl, ownfx_schema) == 0x158);
+C_ASSERT(offsetof(ParCtl, ownfx_moving) == 0x17C);
+C_ASSERT(offsetof(ParCtl, ownfx_work_us) == 0x184);
+C_ASSERT(offsetof(ParCtl, ownfx_steps_total) == 0x188);
+C_ASSERT(offsetof(ParCtl, ownfx_steps) == 0x7410 && sizeof(ParOwnStep) == 8);
 C_ASSERT(offsetof(ParCtl, dir) == 0x1200);
+C_ASSERT(offsetof(ParCtl, rate_schema) == 0x18C);
+C_ASSERT(offsetof(ParCtl, rate_sync) == 0x1A0);
 C_ASSERT(offsetof(ParCtl, fps_src) == 0x1400);
 C_ASSERT(offsetof(ParCtl, frames) == 0x1410);
 C_ASSERT(sizeof(ParCtl) <= PARCTL_SIZE);
@@ -122,6 +129,25 @@ void par_ctl_fluid(unsigned method, unsigned flags)
     if (flags & 0x10) c->fluids_hw++;
 }
 
+// Slow-frame log (par_ctl.h): physics time per frame, a side ring beside c->frames (not in the shared block, whose layout the panel reads).
+volatile LONG g_frm_fetch_us, g_frm_fetches, g_frm_coll_us, g_frm_coll_calls;
+typedef struct ParFramePhys { unsigned fetch_us, fetches, coll_us, coll_calls; } ParFramePhys;
+static ParFramePhys g_fphys[PARCTL_FRAMES];
+int par_slow_frame_ms(void)
+{
+    static int v = -1;
+    if (v < 0) { char e[16]; DWORD n = GetEnvironmentVariableA("PXPAR_SLOW_FRAME_MS", e, sizeof(e)); int ms = n && n < sizeof(e) ? atoi(e) : 0; v = ms >= 5 && ms <= 500 ? ms : 0; }
+    return v;
+}
+static void par_frame_physics(unsigned slot)                // the counters' growth since the previous frame of the game's window
+{
+    static unsigned last[4];
+    unsigned now[4] = { (unsigned)g_frm_fetch_us, (unsigned)g_frm_fetches, (unsigned)g_frm_coll_us, (unsigned)g_frm_coll_calls };
+    ParFramePhys* p = &g_fphys[slot];
+    p->fetch_us = now[0] - last[0]; p->fetches = now[1] - last[1]; p->coll_us = now[2] - last[2]; p->coll_calls = now[3] - last[3];
+    memcpy(last, now, sizeof(last));
+}
+
 // One present (key = window handle of the present, so a game's overlay/secondary windows do not mix into its frame rate).
 // The window with the most presents in the last 2 s is the game's.
 int par_ctl_frame(unsigned key)
@@ -151,13 +177,76 @@ int par_ctl_frame(unsigned key)
     f->t_ms = (unsigned)((n.QuadPart - t0) * 1000 / freq);
     unsigned enabled = c->enabled != 0;
     unsigned gpu = (c->physx_processor & (PC_PROC_KNOWN | PC_PROC_GPU)) == (PC_PROC_KNOWN | PC_PROC_GPU);
-    unsigned mode = gpu ? 4u : !enabled ? 0u : !c->effects_mode ? 1u : c->effects_promax ? 3u : 2u;
+    unsigned mode = gpu ? 4u : !enabled ? 0u : !c->effects_mode ? 1u : (par_ctl_offers_promax(c->game) && c->effects_promax) ? 3u : 2u;
     unsigned threads = gpu || !enabled ? 1u : c->threads;
     f->flags = PC_FRAME_MODE_INFO | enabled | (mode << 1) | ((c->effects_status & 3u) << 4) | ((threads & 63u) << 8);
+    if (par_slow_frame_ms()) par_frame_physics(c->frames_total % PARCTL_FRAMES);
     if (g_trace_on) par_trace(TR_PRESENT, c->frames_total, key);
     if(g_call_trace_on){par_calls_register(PCALL_FRAME_HOOK);par_call_end(par_call_begin(),PCALL_FRAME,NULL,c->frames_total,key,(unsigned)(f->ms*1000));}
     c->frames_total++;
     return 1;
+}
+
+// Optional frame-rate log (PXPAR_FPS_LOG = seconds, 1-60, or the same number in par_fpslog.txt beside the loader; the scene launchers set it for measurement runs). It reads the frame ring the Present hooks
+// fill, so it logs in every mode, Off included, and whether or not a physics hook runs (par_280.c logs fps only from its collision stage, which Off and
+// a scene without particles never call). 1% low as in the overlay (par_overlay.c): the average of the slowest 1% of the frames. Polled by par_fps.c.
+static int cmp_ms(const void* a, const void* b) { float x = *(const float*)a, y = *(const float*)b; return x < y ? -1 : x > y ? 1 : 0; }
+void par_ctl_fps_log_poll(void)
+{
+    static int inited; static DWORD period, last_tick; static unsigned last_total; static float buf[PARCTL_FRAMES];
+    static const char* const modes[] = { "off", "exact", "enhanced", "max", "gpu" };
+    ParCtl* c = g_ctl;
+    if (!inited) {
+        char v[16]; DWORD n = GetEnvironmentVariableA("PXPAR_FPS_LOG", v, sizeof(v)); int s = n && n < sizeof(v) ? atoi(v) : 0;
+        if (!s) {                                                           // or "par_fpslog.txt" beside the loader: games that Steam restarts lose the environment
+            char p[MAX_PATH * 2]; snprintf(p, sizeof(p), "%spar_fpslog.txt", c->dir);
+            FILE* f = fopen(p, "r"); if (f) { if (fscanf(f, "%d", &s) != 1) s = 5; fclose(f); }
+        }
+        inited = 1; period = s >= 1 && s <= 60 ? (DWORD)s * 1000u : 0;
+        if (period) logf_("par/fps-log: frame rate every %d s from the Present hooks, in every mode (PXPAR_FPS_LOG)", s);
+    }
+    if (!period) return;
+    DWORD now = GetTickCount(); unsigned total = c->frames_total;
+    if (!last_tick) { last_tick = now; last_total = total; return; }
+    if (now - last_tick < period) return;
+    unsigned n = total - last_total, lost = 0;
+    if (n > PARCTL_FRAMES - 32) { lost = n - (PARCTL_FRAMES - 32); n = PARCTL_FRAMES - 32; }   // the oldest slots of a full ring may be overwritten meanwhile
+    double sum = 0, slow = 0; unsigned k = 0, flags = 0;
+    int slow_ms = par_slow_frame_ms(); enum { NSLOW = 8 }; unsigned slow_idx[NSLOW], nslow = 0, over = 0; double fetch_us = 0, coll_us = 0, coll_calls = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned idx = (total - n + i) % PARCTL_FRAMES;
+        const ParFrame* f = &c->frames[idx];
+        float ms = f->ms; if (!(ms > 0.0f)) continue;
+        buf[k++] = ms; sum += ms; flags = f->flags;
+        if (slow_ms) {
+            const ParFramePhys* p = &g_fphys[idx]; fetch_us += p->fetch_us; coll_us += p->coll_us; coll_calls += p->coll_calls;
+            if (ms > (float)slow_ms) {                                      // keep the NSLOW slowest, in time order
+                ++over;
+                if (nslow < NSLOW) slow_idx[nslow++] = idx;
+                else { unsigned m = 0; for (unsigned j = 1; j < NSLOW; ++j) if (c->frames[slow_idx[j]].ms < c->frames[slow_idx[m]].ms) m = j;
+                       if (ms > c->frames[slow_idx[m]].ms) { memmove(&slow_idx[m], &slow_idx[m + 1], (NSLOW - 1 - m) * sizeof(unsigned)); slow_idx[NSLOW - 1] = idx; } }
+            }
+        }
+    }
+    double secs = (now - last_tick) / 1000.0;
+    last_tick = now; last_total = total;
+    if (!k) return;                                                         // no frames (loading, minimised): nothing to say
+    qsort(buf, k, sizeof(float), cmp_ms);
+    unsigned worst = k / 100; if (!worst) worst = 1;
+    for (unsigned i = 0; i < worst; ++i) slow += buf[k - 1 - i];
+    unsigned mode = (flags >> 1) & 7u; if (mode > 4) mode = 0;
+    logf_("par/fps-log: last %.1f s: %u frames, %.1f fps, 1%% low %.1f fps, slowest %.1f ms; %s, %u threads%s", secs, k + lost, 1000.0 * k / sum,
+          1000.0 * worst / slow, buf[k - 1], modes[mode], (flags >> 8) & 63u, lost ? " (ring overrun: the oldest frames are counted but not timed)" : "");
+    if (!slow_ms) return;
+    // The game thread's wait in fetchResults is the part of the frame physics holds up; the collision stage runs on the PhysX thread inside that step.
+    logf_("par/fps-log: physics per frame: fetchResults %.2f ms (%.0f%% of frame time), collision stage %.2f ms in %.1f calls; %u frames over %d ms",
+          fetch_us / 1000.0 / k, fetch_us / 10.0 / sum, coll_us / 1000.0 / k, coll_calls / k, over, slow_ms);
+    unsigned clock = par_ctl_now_ms();
+    for (unsigned j = 0; j < nslow; ++j) {
+        const ParFrame* f = &c->frames[slow_idx[j]]; const ParFramePhys* p = &g_fphys[slow_idx[j]];
+        logf_("par/slow-frame: %.1f ms, %.2f s ago: fetchResults %.1f ms in %u blocking calls, collision stage %.1f ms in %u calls, the rest %.1f ms",
+              f->ms, (clock - f->t_ms) / 1000.0, p->fetch_us / 1000.0, p->fetches, p->coll_us / 1000.0, p->coll_calls, f->ms - p->fetch_us / 1000.0);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ optional event trace

@@ -28,7 +28,7 @@ typedef const ProfData* (__fastcall *readprof_fn)(void*, void*, int);
 static int SCENE_SLOT_SIM = 140, SCENE_SLOT_CHECK = 141, SCENE_SLOT_CLOTH = 131, SCENE_SLOT_FETCH = 142, SCENE_SLOT_PROF = 144;
 #define MAX_SCENES 8
 
-static int g_flag = -1, g_done, g_flag_prof;
+static int g_flag = -1, g_done, g_flag_prof, g_flag_slow;
 static fetch_fn g_orig_fetch; static sim_fn g_orig_sim; static check_fn g_orig_check;
 typedef void* (__fastcall *createcloth_fn)(void*, void*, const void*);
 static createcloth_fn g_orig_cloth; static int g_cloth_dumps;
@@ -106,7 +106,14 @@ static int __fastcall hook_fetch(void* scene, void* edx, int status, int block, 
     int tidx = g_trace_on ? scene_idx(scene) : -1;
     if (tidx >= 0) par_trace(TR_SCENE_FETCH, (unsigned)tidx, (unsigned)(status & 0xFFFF) | ((unsigned)(block & 1) << 16));
     LONGLONG call_start=par_call_begin();
+    LARGE_INTEGER fa; if (g_flag_slow) QueryPerformanceCounter(&fa);
     int r = g_orig_fetch(scene, edx, status, block, err);
+    if (g_flag_slow) {                                          // slow-frame log: the game's time in fetchResults (par_ctl.h)
+        static LONGLONG freq; LARGE_INTEGER fb; QueryPerformanceCounter(&fb);
+        if (!freq) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); freq = f.QuadPart; }
+        InterlockedExchangeAdd(&g_frm_fetch_us, (LONG)((fb.QuadPart - fa.QuadPart) * 1000000 / freq));
+        if (block) InterlockedIncrement(&g_frm_fetches);
+    }
     par_call_end(call_start,PCALL_FETCH,scene,(unsigned)status,(unsigned)block,(unsigned)r);
     if (tidx >= 0) par_trace(TR_SCENE_FETCH_RET, (unsigned)tidx, (unsigned)(r & 1));
     // A nonblocking poll can return while the scene still owns its buffers.
@@ -123,7 +130,10 @@ static int __fastcall hook_fetch(void* scene, void* edx, int status, int block, 
                 return r;
             }
             __try { dump(scene, g_sc[idx].fetches, (now - g_sc[idx].last) / 1000.0, idx); }
-            __except (EXCEPTION_EXECUTE_HANDLER) { logf_("prof: exception %08lX while reading the profiler - disabled", GetExceptionCode()); DWORD o; if (VirtualProtect(&g_scene_vt[SCENE_SLOT_FETCH], 4, PAGE_READWRITE, &o)) { g_scene_vt[SCENE_SLOT_FETCH] = (void*)g_orig_fetch; VirtualProtect(&g_scene_vt[SCENE_SLOT_FETCH], 4, o, &o); } g_flag_prof = 0; }
+            // The slot goes back to the core only if it still holds this hook: the own fluid's host may have wrapped it since (it
+            // chains to this hook), and writing the core's function over the host's would unhook it. Otherwise this hook stays in the
+            // chain and, with g_flag_prof 0, only passes calls on.
+            __except (EXCEPTION_EXECUTE_HANDLER) { logf_("prof: exception %08lX while reading the profiler - disabled", GetExceptionCode()); DWORD o; if (VirtualProtect(&g_scene_vt[SCENE_SLOT_FETCH], 4, PAGE_READWRITE, &o)) { InterlockedCompareExchangePointer(&g_scene_vt[SCENE_SLOT_FETCH], (void*)g_orig_fetch, (void*)hook_fetch); VirtualProtect(&g_scene_vt[SCENE_SLOT_FETCH], 4, o, &o); } g_flag_prof = 0; }
             g_sc[idx].last = now; g_sc[idx].fetches = 0;
         }
     }
@@ -145,11 +155,15 @@ void par_prof_poll(const char* dir, int core_kind)          // core_kind: 0 not 
     if (g_flag < 0) {
         char p[MAX_PATH * 2]; snprintf(p, sizeof(p), "%spar_prof.txt", dir); char e[8];
         g_flag_prof = (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) || (GetEnvironmentVariableA("PXPAR_PROF", e, sizeof(e)) > 0 && e[0] == '1');
-        g_flag = g_flag_prof || g_trace_on || g_call_trace_on;
+        g_flag_slow = par_slow_frame_ms() != 0;
+        g_flag = g_flag_prof || g_trace_on || g_call_trace_on || g_flag_slow;
         if (!g_flag) { g_done = 1; return; }
-        logf_("prof: scene hooks requested (profiler log: %s, event trace: %s)", g_flag_prof ? "on" : "off", g_trace_on ? "on" : "off");
+        logf_("prof: scene hooks requested (profiler log: %s, event trace: %s, slow-frame timing: %s)", g_flag_prof ? "on" : "off", g_trace_on ? "on" : "off", g_flag_slow ? "on" : "off");
     }
     void* sdk = par_sdk(); if (!sdk) return;                    // the SDK only exists once par_install has identified the core
+    // Mirror's Edge's 2.8.0.7 core keeps the 2.8.x scene slots: minisim steps it through the 2.8.4 headers (simulate 140, fetchResults 142) with
+    // state hashes equal to its serial runs. Only the slow-frame timing is meant for it; the profiler dump is untested there.
+    if (!core_kind && g_ctl->game == PC_GAME_MIRRORS) core_kind = 1;
     if (!core_kind) { logf_("prof: only implemented for the PhysX 2.8.3 cores, Arkham City's 2.8.4 and Cryostasis's 2.7.3 - off"); g_done = 1; return; }
     if (core_kind == 2) { SCENE_SLOT_SIM = 122; SCENE_SLOT_CHECK = 123; SCENE_SLOT_FETCH = 124; SCENE_SLOT_PROF = 126; SCENE_SLOT_CLOTH = -1; }
     void** svt = *(void***)sdk;
@@ -161,8 +175,12 @@ void par_prof_poll(const char* dir, int core_kind)          // core_kind: 0 not 
         void** vt = *(void***)sc;
         if (!in_physxcore(vt[SCENE_SLOT_FETCH]) || !in_physxcore(vt[SCENE_SLOT_PROF])) { logf_("prof: scene vtable slots are not inside PhysXCore - off"); g_done = 1; return; }
         DWORD old; if (!VirtualProtect(&vt[SCENE_SLOT_FETCH], 4, PAGE_READWRITE, &old)) { logf_("prof: cannot patch the scene vtable - off"); g_done = 1; return; }
-        g_orig_fetch = (fetch_fn)vt[SCENE_SLOT_FETCH]; g_orig_sim = (sim_fn)vt[SCENE_SLOT_SIM]; g_orig_check = (check_fn)vt[SCENE_SLOT_CHECK]; g_scene_vt = vt;
-        vt[SCENE_SLOT_FETCH] = (void*)hook_fetch;
+        // Swapped only if the slot still holds what was checked: the own fluid's host may patch it from the game's thread meanwhile.
+        { void* cur = vt[SCENE_SLOT_FETCH];
+          g_orig_fetch = (fetch_fn)cur; g_orig_sim = (sim_fn)vt[SCENE_SLOT_SIM]; g_orig_check = (check_fn)vt[SCENE_SLOT_CHECK]; g_scene_vt = vt;
+          if (!in_physxcore(cur) || InterlockedCompareExchangePointer(&vt[SCENE_SLOT_FETCH], (void*)hook_fetch, cur) != cur) {
+              VirtualProtect(&vt[SCENE_SLOT_FETCH], 4, old, &old); g_scene_vt = NULL; return;   // changed under us: look again at the next poll
+          } }
         if ((g_trace_on||g_call_trace_on||(g_flag_prof && core_kind == 2)) && in_physxcore(vt[SCENE_SLOT_SIM]) && in_physxcore(vt[SCENE_SLOT_CHECK])) {
             DWORD o2; VirtualProtect(&vt[SCENE_SLOT_SIM], 8, PAGE_READWRITE, &o2);           // simulate (140) and checkResults (141) are adjacent
             par_calls_register(PCALL_SCENE_HOOKS);

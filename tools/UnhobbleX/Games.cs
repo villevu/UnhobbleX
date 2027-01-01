@@ -30,6 +30,14 @@ namespace UnhobbleX
         public string Bundled;                      // the PhysX System Software installer that comes with the game, relative to the game folder
         public string Effects, EffectsPartial;      // what gets faster, in players' words (EffectsPartial: on a core where cloth stays single-threaded)
         public string Hint;                         // where the game's PhysX effects are switched on
+        public string LoaderSub;                    // the folder under the game folder the game loads PhysXLoader.dll from (Alice: PhysXLocal); null = the game folder
+        public string SceneGame;                    // the scene catalog's game id, for games not on Steam (AppId 0), which the AppId cannot tell apart
+        public bool RunAsInvoker;                   // its installer marks the exe "Run as administrator": Start game runs it as the user, so the panel can reach it
+        public string CfgEffects;                   // its PhysX effects setting: "@key = value" in config.cfg beside the exe (Cryostasis)
+        public int CfgMinShaderModel;               // the lowest @r.shadermodel in that config.cfg at which the effects exist (Cryostasis: 4; 0 = no limit)
+        public bool InitWindowed;                   // windowed mode is r.windowed in Data\Scripts\init.cfg (Cryostasis): the Games page can switch it (Installer.SetWindowed)
+        public bool MadnessPatch;                   // UnhobbleX+ lifts its 30 fps limit, and the community MadnessPatch keeps its hair and dress steady above it (Alice): the Games page says so and links to it
+        public bool LargeAddressSwitch;             // a 32-bit exe without the Large Address Aware flag that can run out of its 2 GB (Cryostasis): the Games page can set it
     }
 
     public enum LoaderState { Missing, Original, Current, Outdated }
@@ -43,9 +51,14 @@ namespace UnhobbleX
         public bool SetupIncomplete;
         public bool Partial;                        // supported core, but cloth stays single-threaded on it
         public int Effects = -1;                    // the game's PhysX effects setting: -1 not checked (no text config, or not written yet), 0 off, 1 on
+        public int ShaderModel = -1;                // @r.shadermodel in config.cfg, for a game with CfgMinShaderModel; -1 not set (the game's default)
+        public int Windowed = -1;                   // for a game with InitWindowed: 1 windowed, 0 fullscreen, -1 unknown
+        public int LargeAddress = -1;               // for a game with LargeAddressSwitch: 1 the exe is Large Address Aware (4 GB), 0 not (2 GB), -1 unknown
+        public int PatchFps = -2;                   // for a game with MadnessPatch: -1 the patch is not installed, 0 installed with MaxFPS = 0 (its "no limit"), n its MaxFPS; -2 any other game
         public string Working;                      // when unhobblex_working.txt was written (a step ran on several threads), or null
         public bool LastRunNoWork;                  // latest checked log did not confirm parallel work (diagnostic, not a fault)
-        public string LoaderPath { get { return Path.Combine(Dir, "PhysXLoader.dll"); } }
+        public string LoaderDir { get { return Def.LoaderSub == null ? Dir : Path.Combine(Dir, Def.LoaderSub); } }   // our loader, its log and its settings files
+        public string LoaderPath { get { return Path.Combine(LoaderDir, "PhysXLoader.dll"); } }
     }
 
     public class NoBackupException : Exception { public NoBackupException(string m) : base(m) { } }
@@ -71,25 +84,37 @@ namespace UnhobbleX
             new GameDef { Name = "Batman: Arkham City GOTY", SteamDir = "Batman Arkham City GOTY", Tail = @"Binaries\Win32", Exe = "BatmanAC.exe", AppId = 200260, LocalCore = true,
                           Effects = "debris, paper and smoke particles", Hint = "Launcher → Graphics → Hardware Accelerated PhysX: Normal or High" },
             // experimental: collision stage of the 2.8.0 fluid path (loader/par_280.c), opt-in, see docs/MIRRORS_EDGE_AUDIT.md
-            new GameDef { Name = "Mirror's Edge (experimental)", SteamDir = "mirrors edge", Tail = "Binaries", Exe = "MirrorsEdge.exe", AppId = 17410, RuntimeVersion = "2.8.0",
+            // Steam can keep the original in PhysXLocal. Our loader goes beside the exe, leaving that copy intact.
+            new GameDef { Name = "Mirror's Edge (experimental)", SteamDir = "mirrors edge", Tail = "Binaries", Exe = "MirrorsEdge.exe", AppId = 17410, SystemLoader = true, RuntimeVersion = "2.8.0",
                           Effects = "glass, debris and particle collision", Hint = "Options → PhysX: on" },
             // not on Steam (AppId 0): found through "Add a game folder…". The exe refuses to start without the launcher's -exec argument.
+            // its own 2.8.4.4 core ("special\Alice2") in Binaries\Win32, loaded through PhysXLocal\PhysXLoader.dll (collision and SPH; docs/ALICE_MADNESS_RETURNS_AUDIT.md)
+            new GameDef { Name = "Alice: Madness Returns", SteamDir = "Alice Madness Returns", Tail = @"Binaries\Win32", Exe = "AliceMadnessReturns.exe", AppId = 19680, LocalCore = true, LoaderSub = "PhysXLocal", MadnessPatch = true,
+                          Effects = "fluids and particles", Hint = "Options → Video → PhysX: High" },
             new GameDef { Name = "Cryostasis Tech Demo", SteamDir = "", Tail = "", Exe = "cryostasis.exe", SystemLoader = true, RuntimeVersion = "2.7.3", Args = "-exec \"@g.benchmark 1\"", Bundled = @"PhysX\PhysX_8.11.18_SystemSoftware.exe",
-                          Effects = "water and debris" },
+                          Effects = "water and debris", SceneGame = "Cryo" },
+            // the full game (GOG; also the 1C / retail 1.02 PhysX patch): the demo's engine and the same PhysX 2.7.3 runtime, told apart from the demo by its exe (IsCryoDemo).
+            // No PhysX installer in the GOG folder, so it runs on the installed 2.7.3 runtime. Its PhysX effects are @p.fluids in config.cfg beside the exe.
+            new GameDef { Name = "Cryostasis", SteamDir = "", Tail = "", Exe = "cryostasis.exe", SystemLoader = true, RuntimeVersion = "2.7.3", SceneGame = "CryoFull", RunAsInvoker = true, CfgEffects = "@p.fluids", CfgMinShaderModel = 4, InitWindowed = true, LargeAddressSwitch = true,
+                          Effects = "water, ice, sparks and debris", Hint = "Options → Video → PhysX effects: on" },
         };
+        public const string MadnessPatchDownload = "https://github.com/Wemino/MadnessPatch/releases/latest";   // linked, never bundled or downloaded by the panel
         public const string PhysXDownload = "https://www.nvidia.com/en-us/drivers/physx/physx-9-23-1019-driver/";
-        const long CoreBl2 = 4318208, Core283New = 4788776, Core283Old = 3032416; const uint CoreBl2Crc = 0x986310DDu;
-        const long CoreLastLight = 3421504; const uint CoreLastLightCrc = 0x31808860u;
+        const long CoreBl2 = 4318208, Core283New = Runtime283.PX2_8_3_46_SIZE, Core283Old = Runtime283.PX2_8_3_37_SIZE; const uint CoreBl2Crc = 0x986310DDu;
+        const long CoreLastLight = Runtime283.PX2_8_3_43_SIZE;
+        const long CoreAlice = 3567104; const uint CoreAliceCrc = 0xC5BC4653u;                    // Alice: Madness Returns' own 2.8.4.4 ("special\Alice2")
         const long CoreArkhamCity = 3569000; const uint CoreArkhamCityCrc = 0x0048B81Fu;          // Arkham City GOTY's own 2.8.4.6 ("special\bm2-pcpatch")
         const long CoreArkham = 4113760; const uint CoreArkhamCrc = 0xE7E0E2FAu;
         const long CoreArkham58 = 5827112; const uint CoreArkham58Crc = 0xC20196E2u;                // 2.8.1.58 from PhysX 9.23.1019 (current NVIDIA drivers): collision stage only
         const long CoreArkham33 = 4543768; const uint CoreArkham33Crc = 0xAB09441Au;                // 2.8.1.33 from the PhysX 9.09.0814 that comes with the game: 2.8.1.51 moved
-        const long Core283Metro = 3650912; const uint Core283MetroCrc = 0x2A41ECCEu;                // 2.8.3.31 from the PhysX 9.10.0222 that comes with Metro 2033
+        const long Core283Metro = Runtime283.PX2_8_3_31_SIZE; const uint Core283MetroCrc = 0x2A41ECCEu;                // 2.8.3.31 from the PhysX 9.10.0222 that comes with Metro 2033
         const long CoreMirrors = 3933536; const uint CoreMirrorsCrc = 0x0BCF242Au;      // installed 2.8.0 runtime (PhysX System Software 9.10.0513)
         const long CoreMirrorsBundled = 2976848; const uint CoreMirrorsBundledCrc = 0xBC1603A1u;   // 2.8.0.7 shipped in the game's Binaries folder
         const long CoreCryo = 3724640; const uint CoreCryoCrc = 0xB46092B4u;                       // installed 2.7.3.50 runtime (Cryostasis; PhysX System Software 9.10.0513)
         const long CoreCryo28 = 4146456; const uint CoreCryo28Crc = 0x528B2226u;                   // 2.7.3.28: what the demo's bundled PhysX 8.11.18 installs (loader/par_273.h)
         const long CoreCryo57 = 5315112; const uint CoreCryo57Crc = 0x5C746EF9u;                   // 2.7.3.57 from PhysX 9.23.1019 (current NVIDIA drivers)
+        const long CoreCryo56 = 5320128; const uint CoreCryo56Crc = 0x071D9860u;                   // 2.7.3.56 of older PhysX System Software: 2.7.3.57's code (loader/par.c)
+        const long CryoDemoExe = 2969600; const uint CryoDemoExeCrc = 0x24CD1D71u;                 // the Tech Demo's cryostasis.exe (the full game's GOG exe: 3,051,520 bytes)
         const string AddedLoaderMarker = "PhysXLoader.dll.fixphysx-added";
         const string PinnedDir = "UnhobbleX_PhysX";     // loader/physx_loader.c takes <game>\UnhobbleX_PhysX\v<version>\PhysXCore.dll before the installed runtime
 
@@ -99,7 +124,7 @@ namespace UnhobbleX
         class BundledPhysX { public long Size, MsiAt, MsiLen; public string Core; public long CoreSize; public uint CoreCrc; public string Support; }
         static readonly BundledPhysX[] Bundles =
         {
-            new BundledPhysX { Size = 26978304, Core = "2.8.3.37", CoreSize = 3032416, CoreCrc = 0xB25965F1u, Support = "particles and cloth" },                  // Mafia II: PhysX 9.10.0513
+            new BundledPhysX { Size = 26978304, Core = "2.8.3.37", CoreSize = Core283Old, CoreCrc = 0xB25965F1u, Support = "particles and cloth" },                  // Mafia II: PhysX 9.10.0513
             new BundledPhysX { Size = 35996952, MsiAt = 1543052, MsiLen = 34058760, Core = "2.7.3.28", CoreSize = CoreCryo28, CoreCrc = CoreCryo28Crc,              // Cryostasis demo: PhysX 8.11.18
                                Support = "particle collision, neighbour search and SPH passes threaded, exact helper speed-ups" },
             new BundledPhysX { Size = 34304352, MsiAt = 6152915, MsiLen = 27258376, Core = "2.8.3.31", CoreSize = Core283Metro, CoreCrc = Core283MetroCrc,            // Metro 2033: PhysX 9.10.0222
@@ -166,10 +191,12 @@ namespace UnhobbleX
 
         public static int DefaultThreads() { return CpuTopology.DefaultThreadCount; }
         // 12 threads: Cryostasis measured about 6% faster than 8 (docs/CRYOSTASIS_AUDIT.md, Thread count); Metro 2033 lifted its 1% low 59 -> 66 fps
-        // and Last Light's heavy benchmark stretch ran 2.61 -> 1.78 ms per 1k particles (docs/METRO_LAST_LIGHT_AUDIT.md); 16 added only noise
+        // and Last Light's heavy benchmark stretch ran 2.61 -> 1.78 ms per 1k particles (docs/METRO_LAST_LIGHT_AUDIT.md); Mirror's Edge's flyby ran its heavy
+        // stretch about 8% faster (137 -> 149 fps; docs/MIRRORS_EDGE_AUDIT.md, Thread count with the skip); 16 added only noise
         public static int DefaultThreads(GameDef d)
         {
-            bool twelve = d.Exe == "cryostasis.exe" || d.Exe == "MetroLL.exe" || d.Exe.Equals("metro2033.exe", StringComparison.OrdinalIgnoreCase);
+            bool twelve = d.Exe == "cryostasis.exe" || d.Exe == "MetroLL.exe" || d.Exe.Equals("metro2033.exe", StringComparison.OrdinalIgnoreCase)
+                      || d.Exe.Equals("MirrorsEdge.exe", StringComparison.OrdinalIgnoreCase);
             return twelve ? Math.Max(2, Math.Min(12, Environment.ProcessorCount)) : DefaultThreads();
         }
 
@@ -207,7 +234,7 @@ namespace UnhobbleX
                     && File.Exists(Path.Combine(steamapps.FullName, "appmanifest_" + d.AppId + ".acf"))
                     && steamLibraries.Exists(l => string.Equals(l.TrimEnd('\\'), library.FullName.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)))
                     return SteamStore;
-                if (Directory.GetFiles(root, "goggame-*.info").Length > 0) return GogStore;
+                if (Directory.GetFiles(root, "goggame-*.info").Length > 0 || File.Exists(Path.Combine(root, "goggame.dll"))) return GogStore;   // goggame.dll: older GOG installers (Cryostasis)
                 if (Directory.Exists(Path.Combine(root, ".egstore"))) return EpicStore;
             }
             catch (Exception) { }
@@ -226,10 +253,21 @@ namespace UnhobbleX
         }
 
         static string SettingsFile { get { return DataFolder.In("folders.txt"); } }
+        // Until 2026-12-10 the list was kept in AppData (named FixPhysx until 2026-10-09). Those lists are still read, never written, so games located
+        // with an older version stay found; the next Locate saves the merged list in the data folder.
+        static string[] OldSettingsFiles
+        {
+            get
+            {
+                string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                return new[] { Path.Combine(appData, @"UnhobbleX\folders.txt"), Path.Combine(appData, @"FixPh" + @"ysx\folders.txt") };
+            }
+        }
         public static List<string> CustomFolders()
         {
             var l = new List<string>();
-            foreach (var file in new[] { SettingsFile })
+            var files = new List<string> { SettingsFile }; files.AddRange(OldSettingsFiles);
+            foreach (var file in files)
                 try { if (File.Exists(file)) foreach (var s in File.ReadAllLines(file)) if (s.Trim().Length > 0) AddUnique(l, s.Trim()); } catch (Exception) { }
             return l;
         }
@@ -240,10 +278,24 @@ namespace UnhobbleX
 
         static bool IsGameDir(GameDef d, string dir)
         {
+            string reason;
+            return IsGameDir(d, dir, out reason);
+        }
+
+        static bool IsGameDir(GameDef d, string dir, out string reason)
+        {
+            reason = null;
             try
             {
                 string exe = Path.Combine(dir, d.Exe);
-                if (!File.Exists(exe) || (!d.SystemLoader && !File.Exists(Path.Combine(dir, "PhysXLoader.dll")))) return false;
+                if (!File.Exists(exe)) return false;
+                string loader = Path.Combine(d.LoaderSub ?? "", "PhysXLoader.dll");
+                if (!d.SystemLoader && !File.Exists(Path.Combine(dir, loader)))
+                {
+                    reason = "Found " + d.Exe + ", but " + loader + " is missing. Verify the game files and rescan.";
+                    return false;
+                }
+                if (d.Exe == "cryostasis.exe") return IsCryoDemo(dir) == (d.SceneGame == "Cryo");
                 if (d.AppId != 50130 && d.AppId != 50280) return true;
                 bool demo = new FileInfo(exe).Length == 24942232 && Crc32(exe) == 0x9CFF890Bu;
                 if (d.AppId == 50280) return demo;
@@ -255,13 +307,48 @@ namespace UnhobbleX
             catch (Exception) { return false; }
         }
 
+        // The Tech Demo has its own launcher next to the exe and a smaller exe; any other cryostasis.exe is the full game.
+        static bool IsCryoDemo(string dir)
+        {
+            string exe = Path.Combine(dir, "cryostasis.exe");
+            return File.Exists(Path.Combine(dir, "TechDemoLauncher.exe")) || (new FileInfo(exe).Length == CryoDemoExe && Crc32(exe) == CryoDemoExeCrc);
+        }
+
         // A folder the user picked: the game folder itself, or the folder that holds the exe.
         public static GameInfo Identify(string folder)
         {
-            folder = folder.TrimEnd('\\');
+            string reason;
+            return IdentifyFolder(folder, out reason);
+        }
+
+        public static GameInfo IdentifyFolder(string folder, out string reason)
+        {
+            if (folder.Length > Path.GetPathRoot(folder).Length) folder = folder.TrimEnd('\\', '/');
+            return IdentifySelection(folder, null, out reason);
+        }
+
+        public static GameInfo IdentifyExecutable(string path, out string reason)
+        {
+            reason = null;
+            if (!File.Exists(path)) return null;
+            return IdentifySelection(Path.GetDirectoryName(Path.GetFullPath(path)), Path.GetFileName(path), out reason);
+        }
+
+        // A selected executable must match exactly. Only folder browsing may search a game's subfolder.
+        static GameInfo IdentifySelection(string folder, string exe, out string reason)
+        {
+            string missingLoader = null;
             foreach (var d in Defs)
-                foreach (var c in new[] { folder, d.Tail.Length > 0 ? Path.Combine(folder, d.Tail) : folder })
-                    if (IsGameDir(d, c)) return Inspect(Located(d, c, SteamLibraries()));
+            {
+                if (exe != null && !string.Equals(exe, d.Exe, StringComparison.OrdinalIgnoreCase)) continue;
+                var candidates = exe == null && d.Tail.Length > 0 ? new[] { folder, Path.Combine(folder, d.Tail) } : new[] { folder };
+                foreach (string dir in candidates)
+                {
+                    if (IsGameDir(d, dir, out reason)) return Inspect(Located(d, dir, SteamLibraries()));
+                    if (reason != null) missingLoader = reason;
+                }
+            }
+            reason = missingLoader;
             return null;
         }
 
@@ -382,7 +469,7 @@ namespace UnhobbleX
             if (g.SetupIncomplete) g.State = LoaderState.Outdated;
             if (g.State == LoaderState.Current && g.Def.AppId == 49520 && Bl2BridgeInstalled(g.Dir))
                 g.State = LoaderState.Outdated;     // the old SDK add-on is still there: Update removes it
-            if (g.State == LoaderState.Current && (WantsPin(g) ? !PinnedCurrent(g) : Directory.Exists(Path.Combine(g.Dir, PinnedDir))))
+            if (g.State == LoaderState.Current && (WantsPin(g) ? !PinnedCurrent(g) : Directory.Exists(Path.Combine(g.LoaderDir, PinnedDir))))
                 g.State = LoaderState.Outdated;     // a pin is missing, old, or no longer wanted (the loader would still prefer it to a now fully supported runtime)
             g.HasBackup = Backup(g) != null || AddedLoader(g);
             // A process with no threads has exited and is only held open by another (Metro 2033 after Steam relaunched it): not running.
@@ -390,8 +477,33 @@ namespace UnhobbleX
             CheckCore(g);
             g.Partial = g.CoreOk && (g.CoreText.Contains("single-threaded") || g.CoreText.Contains("partly supported"));
             g.Effects = PhysXEffects(g);
+            g.Windowed = WindowedMode(g);
+            g.LargeAddress = LargeAddressMode(g);
+            g.PatchFps = g.Def.MadnessPatch ? MadnessPatchFps(g.Dir) : -2;
             ReadWorking(g);
             return g;
+        }
+
+        // Alice's engine stops at 31 fps (bSmoothFrameRate, MaxSmoothedFrameRate in AliceEngine.ini). The loader lifts that to 144 in UnhobbleX+ (par_alice_rate.c),
+        // where her hair and dress shake a little; Wemino's MadnessPatch (dinput8.dll and MadnessPatch.ini beside the exe) steadies them and writes its own MaxFPS into
+        // the engine's limit, which the loader then leaves alone. -1: not installed. Otherwise its MaxFPS (120 without the line); it describes 0 as no limit.
+        public static int MadnessPatchFps(string dir)
+        {
+            try
+            {
+                string ini = Path.Combine(dir, "MadnessPatch.ini");
+                if (!File.Exists(ini) || !File.Exists(Path.Combine(dir, "dinput8.dll"))) return -1;
+                Encoding enc; int fps = IniValue(ReadText(ini, out enc), "Graphics", "MaxFPS");
+                return fps < 0 ? 120 : fps;
+            }
+            catch (Exception) { return -1; }
+        }
+        // The frame rate a player can expect, in one sentence (Games / install and Live monitor).
+        public static string PatchFpsText(int fps)
+        {
+            return fps < 0 ? "UnhobbleX+ lifts the game's limit of about 30 FPS to 144. Alice's hair and dress shake slightly at high frame rates. Install MadnessPatch, a free community patch by Wemino, to fix that."
+                 : fps == 0 ? "MadnessPatch is installed with no limit set (MaxFPS = 0 in MadnessPatch.ini). It recommends 120 FPS at most."
+                 : "MadnessPatch is installed: up to " + fps + " FPS (MaxFPS in MadnessPatch.ini). VSync can hold it lower.";
         }
 
         static bool MirrorSetupComplete(string dir)
@@ -411,9 +523,9 @@ namespace UnhobbleX
             string wpid = null;
             try
             {
-                string w = Path.Combine(g.Dir, "unhobblex_working.txt");
+                string w = Path.Combine(g.LoaderDir, "unhobblex_working.txt");
                 if (File.Exists(w)) { var parts = File.ReadAllText(w).Trim().Split(' '); wpid = parts[0]; g.Working = parts.Length > 1 ? parts[1] : File.GetLastWriteTime(w).ToString("yyyy-MM-dd"); }
-                string log = Path.Combine(g.Dir, "physx_loader.log");
+                string log = Path.Combine(g.LoaderDir, "physx_loader.log");
                 if (g.Running || !File.Exists(log) || g.State == LoaderState.Original) return;
                 var head = new char[65536]; int n;
                 using (var r = new StreamReader(new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))) n = r.ReadBlock(head, 0, head.Length);
@@ -505,6 +617,7 @@ namespace UnhobbleX
                 else if (d.Exe == "metro2033.exe") l.Add(Path.Combine(local, @"4A Games\Metro 2033\user.cfg"));
                 else if (d.Exe == "MetroLL.exe") { string root = Path.Combine(local, @"4A Games\Metro LL"); if (Directory.Exists(root)) foreach (var sub in Directory.GetDirectories(root)) l.Add(Path.Combine(sub, "user.cfg")); }
                 else if (d.Exe == "MirrorsEdge.exe") l.Add(Path.Combine(docs, @"EA Games\Mirror's Edge\TdGame\Config\TdEngine.ini"));
+                else if (d.Exe == "AliceMadnessReturns.exe") l.Add(Path.Combine(docs, @"My Games\Alice Madness Returns\AliceGame\Config\AliceEngine.ini"));
                 else if (Mafia2(d))                     // one profile per Steam account, newest first: the one the game used last
                 {
                     string saves = Path.Combine(local, @"2K Games\Mafia II\Saves");
@@ -518,10 +631,12 @@ namespace UnhobbleX
         // Whether the panel can read this game's PhysX effects setting at all, once the game has written it.
         public static bool ReadsEffects(GameDef d)
         {
-            return d.Exe == "Borderlands2.exe" || d.Exe == "ShippingPC-BmGame.exe" || d.Exe == "BatmanAC.exe" || d.Exe == "metro2033.exe" || d.Exe == "MetroLL.exe"
-                || d.Exe == "MirrorsEdge.exe" || Mafia2(d);
+            return d.CfgEffects != null || d.Exe == "Borderlands2.exe" || d.Exe == "ShippingPC-BmGame.exe" || d.Exe == "BatmanAC.exe" || d.Exe == "metro2033.exe" || d.Exe == "MetroLL.exe"
+                || d.Exe == "MirrorsEdge.exe" || d.Exe == "AliceMadnessReturns.exe" || Mafia2(d);
         }
         static bool Mafia2(GameDef d) { return d.AppId == 50130 || d.AppId == 50280; }
+        // The scene / benchmark pages pick a game by AppId; games not on Steam (AppId 0: the Cryostasis Tech Demo and the full game) by their scene game id.
+        public static bool IsSceneGame(GameDef d, int appId, string sceneGame) { return d.AppId == appId && (appId != 0 || d.SceneGame == sceneGame); }
 
         static string IniSection(GameDef d) { return d.Exe == "Borderlands2.exe" ? "SystemSettings" : "Engine.Engine"; }
         const string BoolPattern = "True|False";
@@ -537,6 +652,18 @@ namespace UnhobbleX
         public static int PhysXEffects(GameInfo g)
         {
             var d = g.Def; var files = SettingFiles(d);
+            if (d.CfgEffects != null)
+            {
+                try
+                {
+                    string f = Path.Combine(g.Dir, "config.cfg"); if (!File.Exists(f)) return -1;
+                    Encoding enc; string text = ReadText(f, out enc); int v = AtValue(text, d.CfgEffects);
+                    if (d.CfgMinShaderModel > 0) g.ShaderModel = AtValue(text, ShaderModelKey);
+                    // Cryostasis turns its PhysX water off below shader model 4 whatever @p.fluids says (menu_options.s; 0 physics steps measured at 3)
+                    return v < 0 ? -1 : v > 0 && !ShaderModelTooLow(g) ? 1 : 0;
+                }
+                catch (Exception) { return -1; }
+            }
             if (Mafia2(d))
             {
                 string schema = Mafia2Schema(g.Dir);
@@ -558,10 +685,168 @@ namespace UnhobbleX
             return result;
         }
 
+        // Cryostasis (full game) windowed mode. The game reads r.windowed from Data\Scripts\init.cfg at start (that file sets it to 0 itself, and the game drops
+        // @r.windowed from config.cfg when it rewrites it). On: r.windowed 1, r.showlogos 0 (the 1C logo turns the screen green on new drivers), @r.windowed = 1 and a
+        // window size that fits the screen in config.cfg, and par_bgactive.txt (the game sleeps before it starts Direct3D until its window has been active once).
+        // What it replaces is kept in unhobblex_windowed.txt and comes back when it is turned off (or UnhobbleX is removed). Works at shader model 3 and 4.
+        public const string WindowedState = "unhobblex_windowed.txt";
+        static string InitCfg(GameInfo g) { return Path.Combine(g.Dir, @"Data\Scripts\init.cfg"); }
+        public static int WindowedMode(GameInfo g)
+        {
+            if (!g.Def.InitWindowed || string.IsNullOrEmpty(g.Dir)) return -1;
+            try { string f = InitCfg(g); if (!File.Exists(f)) return -1; Encoding enc; int v = CfgValue(ReadText(f, out enc), "r.windowed"); return v < 0 ? -1 : v > 0 ? 1 : 0; }
+            catch (Exception) { return -1; }
+        }
+        // The game's resolution in config.cfg (@v.sx, @v.sy), or 0 x 0.
+        public static Size CfgSize(GameInfo g)
+        {
+            try { string f = Path.Combine(g.Dir, "config.cfg"); Encoding enc; string t = ReadText(f, out enc); return new Size(Math.Max(0, AtValue(t, "@v.sx")), Math.Max(0, AtValue(t, "@v.sy"))); }
+            catch (Exception) { return Size.Empty; }
+        }
+        public static void SetWindowed(GameInfo g, bool on, int width, int height)
+        {
+            EnsureClosed(g.Def);
+            string init = InitCfg(g), cfg = Path.Combine(g.Dir, "config.cfg"), state = Path.Combine(g.Dir, WindowedState), bg = Path.Combine(g.Dir, "par_bgactive.txt");
+            if (!File.Exists(init)) throw new FileNotFoundException(g.Def.Name + ": Data\\Scripts\\init.cfg is missing, so windowed mode can't be set here.");
+            Encoding ie, ce = Encoding.Default; string itext = ReadText(init, out ie), ctext = File.Exists(cfg) ? ReadText(cfg, out ce) : "";
+            string inext, cnext;
+            if (on)
+            {
+                if (!File.Exists(state))
+                    File.WriteAllText(state, "r.showlogos=" + CfgValue(itext, "r.showlogos")
+                        + "\r\n" + "@r.windowed=" + AtValue(ctext, "@r.windowed")
+                        + "\r\n" + "@v.sx=" + AtValue(ctext, "@v.sx")
+                        + "\r\n" + "@v.sy=" + AtValue(ctext, "@v.sy")
+                        + "\r\nbgactive=" + (File.Exists(bg) ? 1 : 0) + "\r\n", Encoding.ASCII);
+                inext = CfgSet(CfgSet(itext, "r.windowed", "1"), "r.showlogos", "0");
+                cnext = AtSet(ctext, "@r.windowed", "1");
+                if (width > 0 && height > 0) cnext = AtSet(AtSet(cnext, "@v.sx", width.ToString()), "@v.sy", height.ToString());
+            }
+            else
+            {
+                var kept = new Dictionary<string, int>();
+                if (File.Exists(state)) foreach (var line in File.ReadAllLines(state)) { int eq = line.IndexOf('='), v; if (eq > 0 && int.TryParse(line.Substring(eq + 1), out v)) kept[line.Substring(0, eq)] = v; }
+                inext = CfgSet(itext, "r.windowed", "0");
+                int logos, sx, sy, hadBg;
+                if (kept.TryGetValue("r.showlogos", out logos) && logos >= 0) inext = CfgSet(inext, "r.showlogos", logos.ToString());
+                int cw;                                                   // the @r.windowed line as it was, or none
+                cnext = kept.TryGetValue("@r.windowed", out cw) && cw >= 0 ? AtSet(ctext, "@r.windowed", cw.ToString()) : Regex.Replace(ctext, @"(?m)^@r\.windowed[ \t]*=[ \t]*\d+[ \t]*(\r?\n|$)", "");
+                if (kept.TryGetValue("@v.sx", out sx) && kept.TryGetValue("@v.sy", out sy) && sx > 0 && sy > 0) cnext = AtSet(AtSet(cnext, "@v.sx", sx.ToString()), "@v.sy", sy.ToString());
+                if (File.Exists(bg) && (!kept.TryGetValue("bgactive", out hadBg) || hadBg == 0)) File.Delete(bg);
+            }
+            if (inext != itext) { string bak = init + ".unhobblex.bak"; if (!File.Exists(bak)) File.Copy(init, bak); WriteText(init, inext, ie); }
+            if (cnext != ctext && File.Exists(cfg)) { string bak = cfg + ".unhobblex.bak"; if (!File.Exists(bak)) File.Copy(cfg, bak); WriteText(cfg, cnext, ce); }
+            if (on) { if (!File.Exists(bg)) File.WriteAllText(bg, ""); }
+            else if (File.Exists(state)) File.Delete(state);
+        }
+
+        // Cryostasis (full game) is a 32-bit exe without the Large Address Aware flag, so Windows gives it 2 GB of address space. At 3440 x 1440 with the highest
+        // settings it uses about 1.75 GB at an area start with the hook in (docs/CRYOSTASIS_AUDIT.md); running out shows as "Can't upload texture". The flag (0x20 in
+        // the PE file header's Characteristics) gives it 4 GB on 64-bit Windows: checked with the game, its PhysX 2.7.3 and the hook loading a level entirely above
+        // 2 GB. On: a copy of the exe is kept (<exe>.unhobblex.bak), then that one bit is written in place (and the header checksum, if the exe has one; the GOG exe
+        // has none). Off: the copy comes back when the exe is still that copy with the bit set; otherwise (replaced by an update or a repair) the bit is cleared.
+        public const string LargeAddressBackup = ".unhobblex.bak";
+        const ushort LargeAddressAware = 0x20;
+        static string ExePath(GameInfo g) { return Path.Combine(g.Dir, g.Def.Exe); }
+        // The offset of the file header's Characteristics in a 32-bit x86 PE image, or -1. The optional header's CheckSum is 66 bytes further.
+        static int PeCharacteristics(byte[] b)
+        {
+            if (b.Length < 0x40 || b[0] != 'M' || b[1] != 'Z') return -1;
+            int pe = BitConverter.ToInt32(b, 0x3C);
+            if (pe <= 0 || (pe & 3) != 0 || pe + 24 + 96 > b.Length || b[pe] != 'P' || b[pe + 1] != 'E' || b[pe + 2] != 0 || b[pe + 3] != 0) return -1;
+            if (BitConverter.ToUInt16(b, pe + 4) != 0x14C || BitConverter.ToUInt16(b, pe + 24) != 0x10B) return -1;   // i386, PE32
+            return pe + 22;
+        }
+        // The PE header checksum as imagehlp's CheckSumMappedFile computes it: 16-bit one's-complement sum of the file with the CheckSum field as 0, plus its length.
+        static uint PeChecksum(byte[] b, int sumAt)
+        {
+            ulong sum = 0;
+            for (int i = 0; i + 1 < b.Length; i += 2)
+            {
+                if (i == sumAt || i == sumAt + 2) continue;
+                sum += BitConverter.ToUInt16(b, i); sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            if ((b.Length & 1) != 0) { sum += b[b.Length - 1]; sum = (sum & 0xFFFF) + (sum >> 16); }
+            return (uint)((sum & 0xFFFF) + (ulong)b.Length);
+        }
+        public static int LargeAddressMode(GameInfo g)
+        {
+            if (!g.Def.LargeAddressSwitch || string.IsNullOrEmpty(g.Dir)) return -1;
+            try
+            {
+                string exe = ExePath(g); if (!File.Exists(exe)) return -1;
+                byte[] head = new byte[4096]; int n;
+                using (var f = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) n = f.Read(head, 0, head.Length);
+                if (n < head.Length) Array.Resize(ref head, n);
+                int at = PeCharacteristics(head); if (at < 0) return -1;
+                return (BitConverter.ToUInt16(head, at) & LargeAddressAware) != 0 ? 1 : 0;
+            }
+            catch (Exception) { return -1; }
+        }
+        public static void SetLargeAddress(GameInfo g, bool on)
+        {
+            EnsureClosed(g.Def);
+            string exe = ExePath(g), bak = exe + LargeAddressBackup;
+            byte[] b = File.ReadAllBytes(exe);
+            int at = PeCharacteristics(b);
+            if (at < 0) throw new InvalidDataException(g.Def.Name + ": " + g.Def.Exe + " is not a 32-bit Windows program UnhobbleX can read, so it was left alone.");
+            ushort flags = BitConverter.ToUInt16(b, at);
+            if (on)
+            {
+                if ((flags & LargeAddressAware) != 0) return;
+                File.Copy(exe, bak, true);                                  // the exe as it is now, without the flag: what switching back restores
+                WriteExeFlags(exe, b, at, (ushort)(flags | LargeAddressAware));
+                return;
+            }
+            if (File.Exists(bak))
+            {
+                byte[] o = File.ReadAllBytes(bak);
+                if (SameButFlags(b, o, at)) { File.Copy(bak, exe, true); File.Delete(bak); return; }
+                File.Delete(bak);                                           // the exe was replaced since (an update, a repair): the copy is of another one
+            }
+            if ((flags & LargeAddressAware) != 0) WriteExeFlags(exe, b, at, (ushort)(flags & ~LargeAddressAware));
+        }
+        // b is o apart from the Characteristics word and the header checksum.
+        static bool SameButFlags(byte[] b, byte[] o, int at)
+        {
+            if (b.Length != o.Length) return false;
+            for (int i = 0; i < b.Length; i++)
+                if (b[i] != o[i] && !(i >= at && i < at + 2) && !(i >= at + 66 && i < at + 70)) return false;
+            return true;
+        }
+        // Writes only the two Characteristics bytes (and the four checksum bytes, when the exe has a checksum) into the exe, in place.
+        static void WriteExeFlags(string exe, byte[] b, int at, ushort flags)
+        {
+            int sumAt = at + 66;
+            b[at] = (byte)flags; b[at + 1] = (byte)(flags >> 8);
+            bool sum = BitConverter.ToUInt32(b, sumAt) != 0;
+            if (sum) BitConverter.GetBytes(PeChecksum(b, sumAt)).CopyTo(b, sumAt);
+            using (var f = new FileStream(exe, FileMode.Open, FileAccess.Write, FileShare.None))
+            {
+                f.Position = at; f.Write(b, at, 2);
+                if (sum) { f.Position = sumAt; f.Write(b, sumAt, 4); }
+            }
+        }
+
+        const string ShaderModelKey = "@r.shadermodel";
+        // The effects setting is on, or about to be, but the game's shader model is below the one its effects need, so it makes none.
+        public static bool ShaderModelTooLow(GameInfo g) { return g.Def.CfgMinShaderModel > 0 && g.ShaderModel >= 0 && g.ShaderModel < g.Def.CfgMinShaderModel; }
+
+        // Also raises the shader model where the effects need a higher one (Cryostasis; the caller asks first, since saves made at another one may not load).
         public static void TurnOnPhysXEffects(GameInfo g)
         {
             var d = g.Def;
             EnsureClosed(d);
+            if (d.CfgEffects != null)
+            {
+                string f = Path.Combine(g.Dir, "config.cfg"); if (!File.Exists(f)) return;
+                Encoding enc; string text = ReadText(f, out enc), next = AtSet(text, d.CfgEffects, "1");
+                if (d.CfgMinShaderModel > 0) { int sm = AtValue(next, ShaderModelKey); if (sm >= 0 && sm < d.CfgMinShaderModel) next = AtSet(next, ShaderModelKey, d.CfgMinShaderModel.ToString()); }
+                if (next == text) return;
+                string bak = f + ".unhobblex.bak"; if (!File.Exists(bak)) File.Copy(f, bak);
+                WriteText(f, next, enc);
+                return;
+            }
             if (Mafia2(d))
             {
                 var profiles = SettingFiles(d); string schema = Mafia2Schema(g.Dir);
@@ -636,6 +921,19 @@ namespace UnhobbleX
             string nl = text.Contains("\r\n") ? "\r\n" : "\n";
             return text.Substring(0, start) + nl + key + "=" + value + text.Substring(start);
         }
+        // Cryostasis' config.cfg: "@p.fluids = 1"
+        static int AtValue(string text, string key)
+        {
+            var m = Regex.Match(text, @"(?m)^" + Regex.Escape(key) + @"[ \t]*=[ \t]*(\d+)");
+            int v; return m.Success && int.TryParse(m.Groups[1].Value, out v) ? v : -1;
+        }
+        static string AtSet(string text, string key, string value)
+        {
+            var m = Regex.Match(text, @"(?m)^" + Regex.Escape(key) + @"[ \t]*=[ \t]*(\d+)");
+            if (m.Success) return m.Groups[1].Value == value ? text : text.Substring(0, m.Groups[1].Index) + value + text.Substring(m.Groups[1].Index + m.Groups[1].Length);
+            string nl = text.Contains("\r\n") ? "\r\n" : "\n";
+            return text + (text.Length > 0 && !text.EndsWith("\n") ? nl : "") + key + " = " + value + nl;
+        }
         static int CfgValue(string text, string key)
         {
             var m = Regex.Match(text, @"(?m)^" + Regex.Escape(key) + @"[ \t]+(\d+)");
@@ -660,6 +958,14 @@ namespace UnhobbleX
             catch (Exception) { return ""; }
         }
 
+        static bool MatchesRuntime(string path, string expected)
+        {
+            using (var file = File.OpenRead(path))
+            using (var hash = System.Security.Cryptography.SHA256.Create())
+                return String.Equals(BitConverter.ToString(hash.ComputeHash(file)).Replace("-", ""),
+                                     expected, StringComparison.OrdinalIgnoreCase);
+        }
+
         static void CheckCore(GameInfo g)
         {
             g.CoreOk = false; g.RuntimeMissing = false;
@@ -671,11 +977,17 @@ namespace UnhobbleX
                     if (!File.Exists(local)) { g.CoreText = "PhysXCore.dll is missing from the game folder."; return; }
                     if (g.Def.Exe == "MetroLL.exe")
                     {
-                        if (new FileInfo(local).Length != CoreLastLight || Crc32(local) != CoreLastLightCrc)
+                        if (new FileInfo(local).Length != CoreLastLight || !MatchesRuntime(local, Runtime283.PX2_8_3_43_SHA))
                             g.CoreText = "This Last Light PhysX build is not supported (original game, not Redux)." + Found(local);
                         else if (!File.Exists(Path.Combine(g.Dir, "cudart32_41_22.dll")))
                             g.CoreText = "Last Light's bundled cudart32_41_22.dll is missing. Restore the game files first.";
                         else { g.CoreOk = true; g.CoreText = "Verified PhysX build: particle collision and cloth threading. UnhobbleX collision caching and UnhobbleX+ settled-particle sleep are available."; }
+                        return;
+                    }
+                    if (g.Def.Exe == "AliceMadnessReturns.exe")
+                    {
+                        if (new FileInfo(local).Length == CoreAlice && Crc32(local) == CoreAliceCrc) { g.CoreOk = true; g.CoreText = "Verified PhysX build: particle collision and SPH threading. UnhobbleX+ offers an experimental black goo simulation."; }
+                        else g.CoreText = "Unrecognized PhysXCore.dll build. UnhobbleX will leave this game untouched." + Found(local);
                         return;
                     }
                     if (g.Def.Exe == "BatmanAC.exe")
@@ -712,13 +1024,13 @@ namespace UnhobbleX
                 {
                     uint crc = File.Exists(local) ? 0 : Crc32(core);
                     if (File.Exists(local)) g.CoreText = "The game folder has its own PhysXCore.dll, a build UnhobbleX does not know: no speed-up." + Found(local);
-                    else if ((len == CoreCryo && crc == CoreCryoCrc) || (len == CoreCryo28 && crc == CoreCryo28Crc) || (len == CoreCryo57 && crc == CoreCryo57Crc))
+                    else if ((len == CoreCryo && crc == CoreCryoCrc) || (len == CoreCryo28 && crc == CoreCryo28Crc) || (len == CoreCryo57 && crc == CoreCryo57Crc) || (len == CoreCryo56 && crc == CoreCryo56Crc))
                     {
                         g.CoreOk = true;
-                        g.CoreText = "PhysX " + (len == CoreCryo ? "2.7.3.50" : len == CoreCryo28 ? "2.7.3.28 (the one the demo installs)" : "2.7.3.57 (current NVIDIA PhysX 9.23)")
+                        g.CoreText = "PhysX " + (len == CoreCryo ? "2.7.3.50" : len == CoreCryo28 ? "2.7.3.28 (the one the demo installs)" : len == CoreCryo57 ? "2.7.3.57 (current NVIDIA PhysX 9.23)" : "2.7.3.56 (older NVIDIA PhysX, the same code as 2.7.3.57)")
                                    + " supported: particle collision, neighbour search and SPH passes threaded, exact helper speed-ups. Simulator checks passed; about 4.7x the frame rate in the demo (measured on 2.7.3.50).";
                     }
-                    else g.CoreText = "This PhysX 2.7.3 runtime is a build UnhobbleX does not know: no speed-up." + Found(core) + " Supported: 2.7.3.50 (PhysX System Software 9.10.0513), 2.7.3.28 (the PhysX 8.11.18 that comes with the demo) and 2.7.3.57 (PhysX 9.23).";
+                    else g.CoreText = "This PhysX 2.7.3 runtime is a build UnhobbleX does not know: no speed-up." + Found(core) + " Supported: 2.7.3.50 (PhysX System Software 9.10.0513), 2.7.3.28 (the PhysX 8.11.18 that comes with the demo), 2.7.3.56 and 2.7.3.57 (PhysX 9.23).";
                     return;
                 }
                 if (g.Def.RuntimeVersion == "2.8.1")
@@ -733,9 +1045,10 @@ namespace UnhobbleX
                     else g.CoreText = "This PhysX 2.8.1 core is a build UnhobbleX does not know: no speed-up." + Found(core) + " Supported: 2.8.1.51 (PhysX System Software 9.10.0513), 2.8.1.33 (the PhysX 9.09.0814 that comes with the game) and 2.8.1.58 (PhysX 9.23, collision only).";
                     return;
                 }
-                if (len == Core283Old) { g.CoreOk = true; g.CoreText = g.Def.Cloth ? "PhysX build supported: particles and cloth." : "PhysX build supported."; }
-                else if (len == Core283New) { g.CoreOk = true; g.CoreText = g.Def.Cloth ? "PhysX build supported: particles (cloth stays single-threaded on this build)." : "PhysX build supported."; }
-                else if (len == Core283Metro && Crc32(core) == Core283MetroCrc) { g.CoreOk = true; g.CoreText = g.Def.Cloth ? "PhysX 2.8.3.31 supported: particles (cloth stays single-threaded on this build)." : "PhysX 2.8.3.31 (the one that comes with Metro 2033) supported. Simulator checks passed, and the built-in benchmark runs on it with UnhobbleX working."; }
+                if (len == Core283Old && MatchesRuntime(core, Runtime283.PX2_8_3_37_SHA)) { g.CoreOk = true; g.CoreText = g.Def.Cloth ? "PhysX build supported: particles and cloth." : "PhysX build supported."; }
+                else if ((len == Core283New && MatchesRuntime(core, Runtime283.PX2_8_3_46_SHA)) ||
+                         (len == Runtime283.PX2_8_3_46_4793792_SIZE && MatchesRuntime(core, Runtime283.PX2_8_3_46_4793792_SHA))) { g.CoreOk = true; g.CoreText = g.Def.Cloth ? "PhysX build supported: particles (cloth stays single-threaded on this build)." : "PhysX build supported."; }
+                else if (len == Core283Metro && MatchesRuntime(core, Runtime283.PX2_8_3_31_SHA)) { g.CoreOk = true; g.CoreText = g.Def.Cloth ? "PhysX 2.8.3.31 supported: particles (cloth stays single-threaded on this build)." : "PhysX 2.8.3.31 (the one that comes with Metro 2033) supported. Simulator checks passed, and the built-in benchmark runs on it with UnhobbleX working."; }
                 else g.CoreText = "The installed PhysX 2.8.3 runtime is a build UnhobbleX does not know: it will change nothing." + Found(core);
             }
             catch (Exception ex) { g.CoreText = "Could not check the PhysX build: " + ex.Message; }
@@ -744,17 +1057,17 @@ namespace UnhobbleX
 
         static string Backup(GameInfo g)
         {
-            foreach (var n in new[] { "PhysXLoader.dll.orig", "PhysXLoader.dll.orig_bl2" }) { string p = Path.Combine(g.Dir, n); if (File.Exists(p)) return p; }
+            foreach (var n in new[] { "PhysXLoader.dll.orig", "PhysXLoader.dll.orig_bl2" }) { string p = Path.Combine(g.LoaderDir, n); if (File.Exists(p)) return p; }
             return null;
         }
 
         static bool AddedLoader(GameInfo g)
         {
-            return g.Def.SystemLoader && File.Exists(Path.Combine(g.Dir, AddedLoaderMarker));
+            return g.Def.SystemLoader && File.Exists(Path.Combine(g.LoaderDir, AddedLoaderMarker));
         }
 
         // ---------------------------------------------------------------- the game's own PhysX
-        static string PinnedCore(GameInfo g) { return Path.Combine(g.Dir, PinnedDir, "v" + g.Def.RuntimeVersion, "PhysXCore.dll"); }
+        static string PinnedCore(GameInfo g) { return Path.Combine(g.LoaderDir, PinnedDir, "v" + g.Def.RuntimeVersion, "PhysXCore.dll"); }
 
         // the known installer that came with the game, if it is there
         static BundledPhysX Bundle(GameInfo g)
@@ -774,10 +1087,17 @@ namespace UnhobbleX
         // on GPU the loader takes NVIDIA's runtime build first (physx_loader.c, runtime_first), since the shipped 2009/2010 builds do nothing on current cards.
         static bool WantsPin(GameInfo g) { var b = Bundle(g); return b != null && b.Support != null && !File.Exists(Path.Combine(g.Dir, "PhysXCore.dll")); }
 
+        static bool BundledCoreMatches(BundledPhysX b, string core)
+        {
+            if (core == null || !File.Exists(core) || new FileInfo(core).Length != b.CoreSize) return false;
+            if (b.CoreSize == Core283Metro) return MatchesRuntime(core, Runtime283.PX2_8_3_31_SHA);
+            if (b.CoreSize == Core283Old) return MatchesRuntime(core, Runtime283.PX2_8_3_37_SHA);
+            return Crc32(core) == b.CoreCrc;
+        }
         static bool PinnedCurrent(GameInfo g)
         {
             var b = Bundle(g); string core = PinnedCore(g);
-            try { return b != null && File.Exists(core) && new FileInfo(core).Length == b.CoreSize && Crc32(core) == b.CoreCrc && File.Exists(Path.Combine(Path.GetDirectoryName(core), "PhysXCooking.dll")); }
+            try { return b != null && BundledCoreMatches(b, core) && File.Exists(Path.Combine(Path.GetDirectoryName(core), "PhysXCooking.dll")); }
             catch (Exception) { return false; }
         }
 
@@ -812,7 +1132,7 @@ namespace UnhobbleX
                 string core = null;
                 foreach (var c in Directory.GetFiles(x, "PhysXCore.dll", SearchOption.AllDirectories))
                     if (string.Equals(Path.GetFileName(Path.GetDirectoryName(c)), "v" + g.Def.RuntimeVersion, StringComparison.OrdinalIgnoreCase)) { core = c; break; }
-                if (core == null || new FileInfo(core).Length != b.CoreSize || Crc32(core) != b.CoreCrc) throw new InvalidDataException("The installer does not hold the expected PhysX " + b.Core + " core.");
+                if (!BundledCoreMatches(b, core)) throw new InvalidDataException("The installer does not hold the expected PhysX " + b.Core + " core.");
                 if (Directory.Exists(fresh)) Directory.Delete(fresh, true);
                 Directory.CreateDirectory(fresh);
                 File.Copy(core, Path.Combine(fresh, "PhysXCore.dll"));
@@ -870,12 +1190,12 @@ namespace UnhobbleX
             if (!File.Exists(g.LoaderPath))
             {
                 if (!g.Def.SystemLoader) throw new FileNotFoundException("The game's PhysXLoader.dll is missing.", g.LoaderPath);
-                if (Backup(g) == null) File.WriteAllText(Path.Combine(g.Dir, AddedLoaderMarker), "Original installation used the system loader; Remove deletes only UnhobbleX's local loader.\r\n");
+                if (Backup(g) == null) File.WriteAllText(Path.Combine(g.LoaderDir, AddedLoaderMarker), "No loader was present beside the game's executable. Remove deletes only UnhobbleX's local loader.\r\n");
             }
             else if (g.State == LoaderState.Original)
             {
                 string kept = Backup(g);
-                if (kept == null) File.Copy(g.LoaderPath, Path.Combine(g.Dir, "PhysXLoader.dll.orig"));
+                if (kept == null) File.Copy(g.LoaderPath, Path.Combine(g.LoaderDir, "PhysXLoader.dll.orig"));
                 else if (!Same(File.ReadAllBytes(kept), File.ReadAllBytes(g.LoaderPath)))
                 {
                     // The game's own loader is not the one saved earlier (the game was updated, or its files were replaced after UnhobbleX was set up): the file
@@ -886,11 +1206,12 @@ namespace UnhobbleX
                 }
             }
             WriteLoader(g.LoaderPath, ours);
-            string par = Path.Combine(g.Dir, "physx_par.txt");
+            string par = Path.Combine(g.LoaderDir, "physx_par.txt");
             if (!File.Exists(par)) File.WriteAllText(par, DefaultThreads(g.Def).ToString());   // keep the user's own startup default
             if (WantsPin(g)) { if (!PinnedCurrent(g)) Pin(g); }
-            else { string pin = Path.Combine(g.Dir, PinnedDir); if (Directory.Exists(pin)) Directory.Delete(pin, true); }   // e.g. a fully supported runtime was installed since
-            try { ShortcutSettings.CopyTo(g.Dir); } catch (IOException) { } catch (UnauthorizedAccessException) { }   // the loader reads custom keys from its own folder
+            else { string pin = Path.Combine(g.LoaderDir, PinnedDir); if (Directory.Exists(pin)) Directory.Delete(pin, true); }   // e.g. a fully supported runtime was installed since
+            try { ShortcutSettings.CopyTo(g.LoaderDir); } catch (IOException) { } catch (UnauthorizedAccessException) { }   // the loader reads custom keys from its own folder
+            try { OwnEffectsSwitch.CopyTo(g.LoaderDir); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             Inspect(g);
         }
 
@@ -907,9 +1228,13 @@ namespace UnhobbleX
                 else if (AddedLoader(g) || withoutOriginal) File.Delete(g.LoaderPath); // Inspect confirmed this is our loader
                 else throw new NoBackupException("There is no backup of the game's original PhysXLoader.dll in this folder.");
             }
-            if (AddedLoader(g)) File.Delete(Path.Combine(g.Dir, AddedLoaderMarker));
-            foreach (var n in new[] { "physx_par.txt", "physx_processor.txt", "physx_loader.log", "unhobblex_working.txt", ShortcutSettings.GameCopyName, MainForm.SceneRunMarker }) { string p = Path.Combine(g.Dir, n); if (File.Exists(p)) File.Delete(p); }
-            string pin = Path.Combine(g.Dir, PinnedDir); if (Directory.Exists(pin)) Directory.Delete(pin, true);   // only our own loader looks there
+            if (AddedLoader(g)) File.Delete(Path.Combine(g.LoaderDir, AddedLoaderMarker));
+            foreach (var n in new[] { "physx_par.txt", "unhobblex_fps.txt", "physx_processor.txt", "physx_loader.log", "unhobblex_working.txt", ShortcutSettings.GameCopyName, OwnEffectsSwitch.GameCopyName, MainForm.SceneRunMarker }) { string p = Path.Combine(g.LoaderDir, n); if (File.Exists(p)) File.Delete(p); }
+            if (g.Def.LoaderSub != null)     // until 2026-12-17 the shortcut and own-effects copies went to the game folder above Alice's PhysXLocal
+                foreach (var n in new[] { ShortcutSettings.GameCopyName, OwnEffectsSwitch.GameCopyName }) { string p = Path.Combine(g.Dir, n); if (File.Exists(p)) File.Delete(p); }
+            string pin = Path.Combine(g.LoaderDir, PinnedDir); if (Directory.Exists(pin)) Directory.Delete(pin, true);   // only our own loader looks there
+            if (g.Def.InitWindowed && File.Exists(Path.Combine(g.Dir, WindowedState))) SetWindowed(g, false, 0, 0);       // windowed mode set here goes back too
+            if (g.Def.LargeAddressSwitch && File.Exists(ExePath(g) + LargeAddressBackup)) SetLargeAddress(g, false);         // and the exe, when the 4 GB flag was set here
             Inspect(g);
         }
     }
@@ -932,7 +1257,7 @@ namespace UnhobbleX
             finally {System.Threading.SynchronizationContext.SetSynchronizationContext(previous);}
         }
         public static void Invalidate() {System.Threading.Interlocked.Increment(ref generation);}
-        static GameInfo Copy(GameInfo g) {return new GameInfo {Def=g.Def,Dir=g.Dir,Steam=g.Steam,Store=g.Store,State=g.State,HasBackup=g.HasBackup,Running=g.Running,CoreOk=g.CoreOk,RuntimeMissing=g.RuntimeMissing,SetupIncomplete=g.SetupIncomplete,CoreText=g.CoreText,Partial=g.Partial,Effects=g.Effects,Working=g.Working,LastRunNoWork=g.LastRunNoWork};}
+        static GameInfo Copy(GameInfo g) {return new GameInfo {Def=g.Def,Dir=g.Dir,Steam=g.Steam,Store=g.Store,State=g.State,HasBackup=g.HasBackup,Running=g.Running,CoreOk=g.CoreOk,RuntimeMissing=g.RuntimeMissing,SetupIncomplete=g.SetupIncomplete,CoreText=g.CoreText,Partial=g.Partial,Effects=g.Effects,ShaderModel=g.ShaderModel,Windowed=g.Windowed,LargeAddress=g.LargeAddress,PatchFps=g.PatchFps,Working=g.Working,LastRunNoWork=g.LastRunNoWork};}
         public static Snapshot Read(bool force)
         {
             lock(gate) {
@@ -940,7 +1265,8 @@ namespace UnhobbleX
                 long now=Stopwatch.GetTimestamp();
                 if(force || cached==null || cachedGeneration!=version || now-stamp>5*Stopwatch.Frequency) {
                     cached=new Snapshot {Games=Installer.FindGames(),HasNvidia=Installer.HasNvidiaGpu(),PhysXOnGpu=Installer.PhysXOnGpu()};
-                    try {ShortcutSettings.SyncGames(cached.Games);} catch(Exception) {}   // copies only what changed; games set up before a shortcut change catch up here
+                    try {ShortcutSettings.SyncGames(cached.Games);} catch(Exception) {}
+                    try {OwnEffectsSwitch.SyncGames(cached.Games);} catch(Exception) {}   // copies only what changed; games set up before a shortcut change catch up here
                     cachedGeneration=version;stamp=Stopwatch.GetTimestamp();
                 }
                 var games=new List<GameInfo>();foreach(var game in cached.Games)games.Add(Copy(game));
@@ -952,7 +1278,7 @@ namespace UnhobbleX
             if(a.Count!=b.Count)return false;
             for(int i=0;i<a.Count;++i) {
                 var x=a[i];var y=b[i];
-                if(x.Def!=y.Def || x.Dir!=y.Dir || x.Steam!=y.Steam || x.Store!=y.Store || x.State!=y.State || x.HasBackup!=y.HasBackup || x.Running!=y.Running || x.CoreOk!=y.CoreOk || x.RuntimeMissing!=y.RuntimeMissing || x.SetupIncomplete!=y.SetupIncomplete || x.CoreText!=y.CoreText || x.Effects!=y.Effects || x.Working!=y.Working || x.LastRunNoWork!=y.LastRunNoWork)return false;
+                if(x.Def!=y.Def || x.Dir!=y.Dir || x.Steam!=y.Steam || x.Store!=y.Store || x.State!=y.State || x.HasBackup!=y.HasBackup || x.Running!=y.Running || x.CoreOk!=y.CoreOk || x.RuntimeMissing!=y.RuntimeMissing || x.SetupIncomplete!=y.SetupIncomplete || x.CoreText!=y.CoreText || x.Effects!=y.Effects || x.ShaderModel!=y.ShaderModel || x.Windowed!=y.Windowed || x.LargeAddress!=y.LargeAddress || x.PatchFps!=y.PatchFps || x.Working!=y.Working || x.LastRunNoWork!=y.LastRunNoWork)return false;
             }
             return true;
         }
@@ -1177,6 +1503,7 @@ namespace UnhobbleX
         ToolStripDropDown statusHelpPopup;
         readonly Timer statusPopupTimer = new Timer { Interval = 10000 };
         List<GameInfo> games = new List<GameInfo>(); readonly List<GameInfo> extra = new List<GameInfo>();
+        int extraAtScanStart;
         readonly Font titleFont = new Font("Segoe UI", 20f, FontStyle.Bold), subFont = new Font("Segoe UI", 11f), nameFont = new Font("Segoe UI", 11.5f, FontStyle.Bold),
                       statusFont = new Font("Segoe UI", 10.5f), buttonFont = new Font("Segoe UI", 10f, FontStyle.Bold), smallFont = new Font("Segoe UI", 9f);
         bool building, hasNvidia, scanAgain, scanned; volatile bool closing; bool? onGpu;
@@ -1259,6 +1586,8 @@ namespace UnhobbleX
                 else {
                     var snapshot = (GameDiscovery.Snapshot)e.Result;
                     games = snapshot.Games; hasNvidia = snapshot.HasNvidia; onGpu = snapshot.PhysXOnGpu; scanned = true;
+                    // A picker can finish while the worker is still using the previous folder list.
+                    for (int i = extraAtScanStart; i < extra.Count; ++i) ShowSelection(extra[i]);
                     Build();
                 }
                 if (scanAgain) { scanAgain = false; Reload(true); }
@@ -1318,6 +1647,7 @@ namespace UnhobbleX
         {
             if (closing || IsDisposed || Disposing) return;
             if (discovery.IsBusy) { scanAgain |= force; return; }
+            extraAtScanStart = extra.Count;
             GameDiscovery.Start(discovery, new ScanRequest { Force = force, Extra = extra.ToArray() });
         }
 
@@ -1326,6 +1656,10 @@ namespace UnhobbleX
         sealed class RowInfo { public Kind Kind; public string Status, Line; public Color Color; public string Glyph; public bool FixEffects; }
 
         static bool Fixable(GameInfo g) { return g.Effects == 0; }
+        // "the PhysX water needs shader model 4; the game is set to 3"
+        static string ShaderModelText(GameInfo g) { return "the PhysX effects need shader model " + g.Def.CfgMinShaderModel + "; the game is set to " + g.ShaderModel; }
+        static string FirstUpper(string t) { return string.IsNullOrEmpty(t) ? t : char.ToUpperInvariant(t[0]) + t.Substring(1); }
+        const string ShaderModelSaves = "Players report that saves made at another shader model may not load (Effect::Load failed). Finish or restart a chapter after the change, or set it back in the game's video options.";
         static string Effects(GameInfo g) { return g.Partial && g.Def.EffectsPartial != null ? g.Def.EffectsPartial : g.Def.Effects; }
 
         static RowInfo Describe(GameInfo g)
@@ -1336,7 +1670,7 @@ namespace UnhobbleX
             if (g.SetupIncomplete) { r.Kind = Kind.Update; r.Status = "Setup incomplete"; r.Color = Warn; r.Glyph = "!"; r.Line = "Some UnhobbleX files are missing from this game. Choose Repair to try again."; return r; }
             // A newer version is not a fault, so it gets the calm information colour and not the warning colour.
             if (g.State == LoaderState.Outdated) { r.Kind = Kind.Update; r.Status = "Update available"; r.Color = Info; r.Glyph = "↑"; r.Line = "Installed loader is out of date. Click Update to install latest version."; return r; }
-            if (Fixable(g)) { r.Kind = Kind.Attention; r.Status = "Game effects are off"; r.Color = Warn; r.Glyph = "!"; r.Line = "Enable PhysX in the game's video settings to use multithreading."; r.FixEffects = true; return r; }
+            if (Fixable(g)) { r.Kind = Kind.Attention; r.Status = "Game effects are off"; r.Color = Warn; r.Glyph = "!"; r.Line = Installer.ShaderModelTooLow(g) ? FirstUpper(ShaderModelText(g)) + "." : "Enable PhysX in the game's video settings to use multithreading."; r.FixEffects = true; return r; }
             if (g.Working != null) { r.Kind = Kind.Working; r.Status = "Working"; r.Color = Good; r.Glyph = "✓"; r.Line = "Confirmed in a previous run on " + g.Working + "."; return r; }
             r.Kind = Kind.Ready; r.Status = "Ready"; r.Color = Good; r.Glyph = "✓";
             r.Line = g.Def.AppId == 17410 ? "UnhobbleX and UnhobbleX+ accelerate particle collisions. UnhobbleX Max adds action effects and flight."
@@ -1493,7 +1827,7 @@ namespace UnhobbleX
         ViewSwitch powerSwitch;
         Label heading, summary, checkTitle, checkText, resultLabel, foundTitle, foundText, emptyLabel, footerNote;
         Button btnAll, btnFound, btnRemoveAll;
-        LinkLabel btnAdd, btnRefresh;
+        LinkLabel btnAdd, btnExe, btnRefresh;
         List<GameInfo> batch = new List<GameInfo>();
         string renderedKey;
         // Rows show plain words by default; a row's Details button opens its explanation, location, effects and actions.
@@ -1510,7 +1844,7 @@ namespace UnhobbleX
             public Button Play, More;
             public LinkLabel Fix;
             public bool Expanded;
-            public Label About, LocCap, EffCap, SeenCap, Seen, WhyCap, Why;
+            public Label About, LocCap, EffCap, RateCap, Rate, SeenCap, Seen, WhyCap, Why;
             public List<Button> Actions = new List<Button>();
             public bool StyledPower;
             public string SupportDetail, SupportPower;
@@ -1531,7 +1865,7 @@ namespace UnhobbleX
                 l.Add("✗  " + DisplayName(g.Def) + " needs NVIDIA PhysX System Software. Open its Details, choose Get PhysX, install it, then press Rescan Games.");
             var setUp = present.FindAll(g => g.State != LoaderState.Original);
             foreach (var g in setUp.FindAll(g => g.Effects == 0))
-                l.Add("✗  " + DisplayName(g.Def) + ": game effects are off" + (g.Def.Hint != null ? " (" + g.Def.Hint + ")" : "") + ". Update and fix turns them on where it can.");
+                l.Add("✗  " + DisplayName(g.Def) + ": game effects are off" + (Installer.ShaderModelTooLow(g) ? " (" + ShaderModelText(g) + ")" : g.Def.Hint != null ? " (" + g.Def.Hint + ")" : "") + ". Update and fix turns them on where it can.");
             // Only games whose setting the panel can read once the game has written it (starting the game once does that). A game it can't read at all
             // would stay on this list for good; its Details names the setting instead.
             var unknown = setUp.FindAll(g => g.Effects == -1 && g.Def.Hint != null && Installer.ReadsEffects(g.Def));
@@ -1556,7 +1890,7 @@ namespace UnhobbleX
             var key = new StringBuilder().Append(scanned).Append(hasNvidia).Append(onGpu);
             foreach (var g in games) key.Append('|').Append(g.Def.AppId).Append(':').Append(g.Dir).Append(':').Append(g.Steam).Append(g.HasBackup).Append(g.RuntimeMissing)
                 .Append(g.State).Append(g.Running).Append(g.CoreOk).Append(g.Partial).Append(g.SetupIncomplete)
-                .Append(g.Effects).Append(g.Working).Append(g.LastRunNoWork).Append(g.CoreText);
+                .Append(g.Effects).Append(g.ShaderModel).Append(g.Windowed).Append(g.LargeAddress).Append(g.PatchFps).Append(g.Working).Append(g.LastRunNoWork).Append(g.CoreText);
             return key.ToString();
         }
         LinkLabel Link(Control parent, string text, EventHandler action, string tooltip = null)
@@ -1663,9 +1997,10 @@ namespace UnhobbleX
                         btnFound = Btn(foundBanner,"Review setup…",0,0,150,36,delegate { DoSetUpFound(list); },false,
                             "Review the supported games found on this PC and confirm which ones can be set up now.");
                     }
-                    else if(scanned && setUp.Count==0) emptyLabel=Text_(content,"No supported game found. Choose a game folder below to check an installation outside Steam.",0,0,400,44,Dim,statusFont);
+                    else if(scanned && setUp.Count==0) emptyLabel=Text_(content,"Choose the game's folder or its main .exe.",0,0,400,44,Dim,statusFont);
                     footer = new BufferedPanel(); content.Controls.Add(footer);
                     btnAdd = Link(footer,"Browse for Game Folder...",delegate { AddFolder(); },"Choose a game installation folder to check a supported game that automatic discovery missed, including installations outside Steam.");
+                    btnExe = Link(footer,"Browse for Game EXE...",delegate { AddExecutable(); },"Choose the main executable of a supported game without launching it.");
                     btnRefresh = Link(footer,"Rescan Games",delegate { if(operationBusy)return; Say("",Dim); Reload(true); },"Check game folders, installed UnhobbleX files, PhysX settings and running games again.");
                     footerNote = Text_(footer,"Your original game files are backed up before any change, so you can undo it.",0,0,400,40,Dim,smallFont);
                     content.Enabled = !operationBusy;
@@ -1683,7 +2018,7 @@ namespace UnhobbleX
                     {
                         if(row.Key==anchorKey) scroll=rows.Top+row.Panel.Top-anchorOffset;
                         if(rebuilt && row.Key==focusKey && !operationBusy) {
-                            Control target=focusRole=="play"?(Control)row.Play:focusRole=="more"?row.More:row.Status;
+                            Control target = focusRole == "play" ? row.Play : focusRole == "more" ? (Control)row.More : row.Status;
                             if(target.CanFocus)target.Focus();
                         }
                     }
@@ -1770,9 +2105,15 @@ namespace UnhobbleX
             }
             if(emptyLabel!=null){y+=gap;int emptyH=TextHeight(emptyLabel,w);b.Set(emptyLabel,x,y,w,emptyH);y+=emptyH;}
             y+=gap;
-            b.Set(btnAdd,0,0,btnAdd.Width,btnAdd.Height);
-            b.Set(btnRefresh,narrow?0:btnAdd.Width+P(24),narrow?btnAdd.Height+P(10):0,btnRefresh.Width,btnRefresh.Height);
-            b.Set(footerNote,0,Math.Max(b.Get(btnAdd).Bottom,b.Get(btnRefresh).Bottom)+P(12),w,TextHeight(footerNote,w));
+            int linkX=0, linkY=0, linkBottom=0;
+            foreach (var link in new[] { btnAdd, btnExe, btnRefresh })
+            {
+                if (linkX > 0 && linkX + link.Width > w) { linkX=0; linkY=linkBottom+gap; }
+                b.Set(link,linkX,linkY,link.Width,link.Height);
+                linkX+=link.Width+P(24);
+                linkBottom=Math.Max(linkBottom,linkY+link.Height);
+            }
+            b.Set(footerNote,0,linkBottom+P(12),w,TextHeight(footerNote,w));
             int footerH=b.Get(footerNote).Bottom+P(12);b.Set(footer,x,y,w,footerH);y+=footerH;
             b.Set(content,0,AutoScrollPosition.Y,PanelLayout.ContentWidth(this),y);
             bool changed=b.ApplyNative();
@@ -1796,7 +2137,7 @@ namespace UnhobbleX
         }
         void HideDetails(GameRow r)
         {
-            foreach (var c in new Control[] { r.About, r.LocCap, r.EffCap, r.SeenCap, r.Seen, r.WhyCap, r.Why }) if (c != null) c.Visible = false;
+            foreach (var c in new Control[] { r.About, r.LocCap, r.EffCap, r.RateCap, r.Rate, r.SeenCap, r.Seen, r.WhyCap, r.Why }) if (c != null) c.Visible = false;
         }
         int LayoutPlainRow(ControlBoundsBatch b, GameRow r, int w, bool narrow)
         {
@@ -1822,10 +2163,10 @@ namespace UnhobbleX
             r.Folder.Visible=r.Expanded; r.Support.Visible=r.Expanded;
             foreach(var a in r.Actions)a.Visible=r.Expanded;
             if(!r.Expanded)return rowH;
-            foreach(var c in new Control[]{r.About,r.LocCap,r.EffCap,r.SeenCap,r.Seen,r.WhyCap,r.Why})if(c!=null)c.Visible=true;
+            foreach(var c in new Control[]{r.About,r.LocCap,r.EffCap,r.RateCap,r.Rate,r.SeenCap,r.Seen,r.WhyCap,r.Why})if(c!=null)c.Visible=true;
             int dw=Math.Max(P(160),w-textX-P(16)), capW=P(150), valX=textX+capW, valW=Math.Max(P(80),dw-capW), y2=headH;
             b.Set(r.About,textX,y2,dw,TextHeight(r.About,dw)); y2=b.Get(r.About).Bottom+P(6);
-            var pairs=new[]{ new[]{r.LocCap,r.Folder}, new[]{r.EffCap,r.Support}, new[]{r.SeenCap,r.Seen}, new[]{r.WhyCap,r.Why} };
+            var pairs=new[]{ new[]{r.LocCap,r.Folder}, new[]{r.EffCap,r.Support}, new[]{r.RateCap,r.Rate}, new[]{r.SeenCap,r.Seen}, new[]{r.WhyCap,r.Why} };
             foreach(var pair in pairs)
             {
                 if(pair[0]==null)continue;
@@ -1924,6 +2265,7 @@ namespace UnhobbleX
             r.StateIcon.AccessibleName=statusLink.AccessibleName; r.StateIcon.AccessibleDescription=explanation;
             r.StateIcon.Click += delegate { tips.Hide(r.StateIcon); ToggleRow(r); };
             if(info.FixEffects)r.Fix=Link(r.Panel,"Turn effects on",delegate {DoEffects(g);},"Enable the game's additional PhysX effects using its supported configuration settings. Close the game first; the changed settings are backed up.");
+            else if(g.PatchFps==-1)r.Fix=Link(r.Panel,"MadnessPatch",delegate {GetMadnessPatch(g);},Installer.PatchFpsText(-1)+"\nOpens its download page in your browser.");
 
             bool update=g.State==LoaderState.Outdated;
             r.Play=Btn(r.Panel,g.SetupIncomplete?"Repair":update?"Update":"Play",0,0,150,40,delegate {if(update)DoInstall(g);else Play(g);},false,
@@ -1947,6 +2289,7 @@ namespace UnhobbleX
             r.Support=Text_(r.Panel,r.SupportDetail,0,0,400,18,r.SupportColor,statusFont);
             r.Support.AutoEllipsis=false; r.Support.Visible=false;
             tips.SetToolTip(r.Support,r.SupportPower+"\n"+g.CoreText);
+            if (g.PatchFps >= -1) { r.RateCap=Caption(r,"Frame rate",Dim,statusFont); r.Rate=Caption(r,Installer.PatchFpsText(g.PatchFps),Ink,statusFont); }
             if (g.Working != null) { r.SeenCap=Caption(r,"Last verified",Dim,statusFont); r.Seen=Caption(r,g.Working,Ink,statusFont); }
             if (update && !g.SetupIncomplete) { r.WhyCap=Caption(r,"Update details",Dim,statusFont); r.Why=Caption(r,"Installed loader files are older than this panel's bundled version.",Ink,statusFont); }
 
@@ -1954,6 +2297,14 @@ namespace UnhobbleX
                 RowAction(r,"Reinstall","Reinstall",delegate {DoInstall(g);},"Install the UnhobbleX version bundled with this panel again. Close the game first; original files are backed up.",!g.Running);
             if (g.RuntimeMissing)
                 RowAction(r,"Get PhysX…","Get PhysX…",delegate {GetPhysX(g);},"Open the PhysX System Software download page in your browser. Install it, then return here and choose Rescan Games.",true);
+            if (g.PatchFps == -1)
+                RowAction(r,"Get MadnessPatch…","Get MadnessPatch…",delegate {GetMadnessPatch(g);},"Open MadnessPatch's download page in your browser. Extract the ZIP into the game folder, next to "+g.Def.Exe+", then return here and choose Rescan Games.",true);
+            if (g.Windowed >= 0)
+                RowAction(r,g.Windowed==1?"Switch to fullscreen":"Switch to windowed",g.Windowed==1?"Fullscreen":"Windowed",delegate {DoWindowed(g);},
+                    g.Windowed==1?"Run the game fullscreen again, at the resolution it had before. Close the game first.":"Run the game in a window that fits your screen, without the startup logos. Close the game first; the changed settings are backed up and come back when you switch back.",!g.Running);
+            if (g.LargeAddress >= 0)
+                RowAction(r,g.LargeAddress==1?"Back to 2 GB of memory":"Allow 4 GB of memory",g.LargeAddress==1?"2 GB memory":"4 GB memory",delegate {DoLargeAddress(g);},
+                    g.LargeAddress==1?"Let the game use 2 GB of memory again, as it shipped. Close the game first.":"Let the game use 4 GB of memory instead of 2 GB (marks its exe Large Address Aware). At high settings it can run out of 2 GB, which shows as \"Can't upload texture\". Close the game first; a copy of the exe is kept.",!g.Running);
             RowAction(r,"Full details…","Details…",delegate {Details(g);},"Show the detected game folder, PhysX core and loader information, including why setup may be unavailable.",true);
             RowAction(r,"Open game folder","Open folder",delegate { try { Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + g.Dir + "\""); } catch (Exception ex) { Say(ex.Message, Bad); } },"Open this game's installation folder in File Explorer.",true);
             RowAction(r,"Remove UnhobbleX","Remove",delegate {DoRemove(g);},"Remove UnhobbleX from this game and restore backed-up original files and settings. Close the game first.",!g.Running);
@@ -1961,14 +2312,16 @@ namespace UnhobbleX
 
         void Details(GameInfo g)
         {
-            string pinned = Path.Combine(g.Dir, "UnhobbleX_PhysX");
-            string fx = g.Effects == 1 ? "on" : g.Effects == 0 ? "off" : Installer.ReadsEffects(g.Def) ? "not checked yet" : "set in the game (UnhobbleX can't read it for this game)";
+            string pinned = Path.Combine(g.LoaderDir, "UnhobbleX_PhysX");
+            string fx = g.Effects == 1 ? "on" : g.Effects == 0 ? (Installer.ShaderModelTooLow(g) ? "off: " + ShaderModelText(g) : "off") : Installer.ReadsEffects(g.Def) ? "not checked yet" : "set in the game (UnhobbleX can't read it for this game)";
             MessageBox.Show(this, DisplayName(g.Def) + "\n\nFolder: " + g.Dir + "\nUnhobbleX: " + (g.SetupIncomplete ? "setup incomplete" : g.State == LoaderState.Current ? "installed, current" : g.State == LoaderState.Outdated ? "installed, update available" : "not installed")
                 + "\nPhysX: " + g.CoreText + (Directory.Exists(pinned) ? "\nUses the PhysX that came with the game (" + pinned + ")." : "")
                 + "\nPhysX effects in the game: " + fx + (g.Def.Hint != null ? " (" + g.Def.Hint + ")" : "")
+                + (g.LargeAddress >= 0 ? "\nMemory: " + (g.LargeAddress == 1 ? "4 GB (the exe is Large Address Aware)" : "2 GB (the exe is not Large Address Aware)") : "")
+                + (g.PatchFps >= -1 ? "\nFrame rate: " + Installer.PatchFpsText(g.PatchFps) : "")
                 + "\nLast verified: " + (g.Working ?? "not yet")
                 + (g.LastRunNoWork ? "\nLatest checked log: parallel work was not confirmed. Menus, short runs and small workloads can cause this; it does not establish a fault." : "")
-                + "\nLog of the last start: " + Path.Combine(g.Dir, "physx_loader.log"),
+                + "\nLog of the last start: " + Path.Combine(g.LoaderDir, "physx_loader.log"),
                 "Details", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
@@ -2165,7 +2518,44 @@ namespace UnhobbleX
         {
             if (operationBusy) return;
             if (g.Running) { Say("Close " + DisplayName(g.Def) + " first: it rewrites its settings when it exits.", Warn); return; }
-            Guarded(g, "Turning on PhysX effects in", "Changing the game's settings file. A copy of the old one is kept.", delegate { Installer.TurnOnPhysXEffects(g); }, DisplayName(g.Def) + ": PhysX effects are on (a copy of the old settings file was kept).");
+            bool sm = Installer.ShaderModelTooLow(g);
+            if (sm && MessageBox.Show(this, DisplayName(g.Def) + " makes its PhysX effects only at shader model " + g.Def.CfgMinShaderModel + ", and it is set to " + g.ShaderModel
+                    + ". Turning the effects on also sets shader model " + g.Def.CfgMinShaderModel + " in config.cfg (a copy of the old file is kept).\n\n" + ShaderModelSaves,
+                    "Turn effects on", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            Guarded(g, "Turning on PhysX effects in", "Changing the game's settings file. A copy of the old one is kept.", delegate { Installer.TurnOnPhysXEffects(g); },
+                DisplayName(g.Def) + ": PhysX effects are on" + (sm ? ", at shader model " + g.Def.CfgMinShaderModel : "") + " (a copy of the old settings file was kept).");
+        }
+
+        void DoWindowed(GameInfo g)
+        {
+            if (operationBusy) return;
+            if (g.Running) { Say("Close " + DisplayName(g.Def) + " first: it rewrites its settings when it exits.", Warn); return; }
+            bool on = g.Windowed != 1; var size = on ? WindowFit(Installer.CfgSize(g), Screen.PrimaryScreen.WorkingArea.Size) : Size.Empty;
+            Guarded(g, on ? "Switching to windowed mode in" : "Switching to fullscreen in", "Changing the game's settings files. A copy of the old ones is kept.",
+                delegate { Installer.SetWindowed(g, on, size.Width, size.Height); },
+                DisplayName(g.Def) + (on ? " runs in a " + size.Width + " × " + size.Height + " window now (startup logos off)." : " runs fullscreen again."));
+        }
+        void DoLargeAddress(GameInfo g)
+        {
+            if (operationBusy) return;
+            if (g.Running) { Say("Close " + DisplayName(g.Def) + " first: Windows doesn't let its exe change while it runs.", Warn); return; }
+            bool on = g.LargeAddress != 1;
+            if (on && MessageBox.Show(this, DisplayName(g.Def) + " is a 32-bit game, so Windows gives it 2 GB of memory. At high settings it can run out, which shows as a \"Can't upload texture\" error. "
+                    + "This sets one flag in " + g.Def.Exe + " (Large Address Aware) so it gets 4 GB.\n\nA copy of the original exe is kept: switching back, or Remove UnhobbleX, puts it back. "
+                    + "Repairing the game (GOG Galaxy's Verify / Repair) also puts the original back.",
+                    "Allow 4 GB of memory", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            Guarded(g, on ? "Allowing 4 GB of memory in" : "Going back to 2 GB of memory in", on ? "Setting one flag in the game's exe. A copy of the original is kept." : "Putting the game's original exe back.",
+                delegate { Installer.SetLargeAddress(g, on); },
+                DisplayName(g.Def) + (on ? " can use 4 GB of memory now (a copy of the original exe was kept)." : " uses 2 GB of memory again, as it shipped."));
+        }
+        // The game's own resolution if a window that size (with its title bar) fits the work area, else the largest common size that does.
+        internal static Size WindowFit(Size game, Size work)
+        {
+            int maxW = work.Width - 16, maxH = work.Height - 39;
+            if (game.Width > 0 && game.Height > 0 && game.Width <= maxW && game.Height <= maxH) return game;
+            foreach (var s in new[] { new Size(3440, 1440), new Size(2560, 1440), new Size(2560, 1080), new Size(1920, 1200), new Size(1920, 1080), new Size(1680, 1050), new Size(1600, 900), new Size(1366, 768) })
+                if (s.Width <= maxW && s.Height <= maxH) return s;
+            return new Size(1280, 720);
         }
 
         void DoSetUpFound(List<GameInfo> found)
@@ -2191,6 +2581,8 @@ namespace UnhobbleX
             if (fresh.Count > 0) text.Append("Set up: " + string.Join(", ", fresh.ConvertAll(g => DisplayName(g.Def)).ToArray()) + "\n");
             if (upd.Count > 0) text.Append("Update: " + string.Join(", ", upd.ConvertAll(g => DisplayName(g.Def)).ToArray()) + "\n");
             if (effects.Count > 0) text.Append("Turn PhysX effects on: " + string.Join(", ", effects.ConvertAll(g => DisplayName(g.Def)).ToArray()) + "\n");
+            foreach (var g in effects.FindAll(Installer.ShaderModelTooLow))
+                text.Append(DisplayName(g.Def) + " also gets shader model " + g.Def.CfgMinShaderModel + " (now " + g.ShaderModel + "): its PhysX effects need it. " + ShaderModelSaves + "\n");
             if (skipped != null && skipped.Count > 0) text.Append("Skipped: " + string.Join(", ", skipped.ConvertAll(g => DisplayName(g.Def) + (g.Running ? " (running)" : " (Unsupported Build)")).ToArray()) + "\n");
             text.Append("\nThe original files are backed up. Close these games first.");
             if (MessageBox.Show(this, text.ToString(), "Set up UnhobbleX", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
@@ -2207,7 +2599,7 @@ namespace UnhobbleX
                 // before any installations if a folder cannot be written to.
                 foreach (var g in install) {
                     Installer.EnsureClosed(g.Def);
-                    string probe=Path.Combine(g.Dir,"unhobblex_write_test_"+Guid.NewGuid().ToString("N")+".tmp");
+                    string probe=Path.Combine(g.LoaderDir,"unhobblex_write_test_"+Guid.NewGuid().ToString("N")+".tmp");
                     try { using(File.Open(probe,FileMode.CreateNew,FileAccess.Write)) {} }
                     finally { if(File.Exists(probe))File.Delete(probe); }
                 }
@@ -2241,8 +2633,13 @@ namespace UnhobbleX
         }
 
         internal static ProcessStartInfo PlayStartInfo(GameInfo g) {
-            return g.Steam ? new ProcessStartInfo("steam://rungameid/"+g.Def.AppId) {UseShellExecute=true}
-                : new ProcessStartInfo(Path.Combine(g.Dir,g.Def.Exe),g.Def.Args??"") {WorkingDirectory=g.Dir,UseShellExecute=true};
+            if (g.Steam) return new ProcessStartInfo("steam://rungameid/"+g.Def.AppId) {UseShellExecute=true};
+            if (!g.Def.RunAsInvoker) return new ProcessStartInfo(Path.Combine(g.Dir,g.Def.Exe),g.Def.Args??"") {WorkingDirectory=g.Dir,UseShellExecute=true};
+            // GOG's installer sets the compatibility flag RUNASADMIN on the exe: started as administrator, the game would ask for UAC and the panel (which
+            // runs as the user) could not open its control block. RunAsInvoker for this start only; CreateProcess, so Windows never prompts.
+            var psi = new ProcessStartInfo(Path.Combine(g.Dir,g.Def.Exe),g.Def.Args??"") {WorkingDirectory=g.Dir,UseShellExecute=false};
+            psi.EnvironmentVariables["__COMPAT_LAYER"] = "RunAsInvoker";
+            return psi;
         }
         void Play(GameInfo g)
         {
@@ -2262,18 +2659,49 @@ namespace UnhobbleX
             catch (Exception ex) { Say(ex.Message, Bad); }
         }
 
+        void GetMadnessPatch(GameInfo g)
+        {
+            if (operationBusy) return;
+            try { Process.Start(Installer.MadnessPatchDownload); Say("Extract MadnessPatch.zip into " + g.Dir + " (next to " + g.Def.Exe + "), then press Rescan Games. Close the game first.", Info); }
+            catch (Exception ex) { Say(ex.Message, Bad); }
+        }
+
+        void AddExecutable()
+        {
+            if (operationBusy) return;
+            using (var dialog = new OpenFileDialog { Title = "Choose the game's main executable",
+                Filter = "Game executables (*.exe)|*.exe", RestoreDirectory = true })
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                string problem;
+                var game = Installer.IdentifyExecutable(dialog.FileName, out problem);
+                AddGame(game, problem ?? "Choose a supported game's main .exe. If it isn't recognized, verify the game files and try again.");
+            }
+        }
+
         void AddFolder()
         {
             if (operationBusy) return;
             var path = FolderPicker.Pick(this, "Choose the game's folder (the one that contains its .exe)",
-                "Choose the folder of a supported game, e.g. Borderlands 2, Metro 2033, Mafia II or the Cryostasis Tech Demo (the one that contains the game's .exe).");
+                "Choose the folder of a supported game, e.g. Borderlands 2, Metro 2033, Mafia II, Cryostasis or the Cryostasis Tech Demo (the one that contains the game's .exe).");
             if (path == null) return;
-            var g = Installer.Identify(path);
-            if (g == null) { Say("No supported game found in that folder (it needs the game's .exe).", Bad); return; }
+            string problem;
+            var g = Installer.IdentifyFolder(path, out problem);
+            AddGame(g, problem ?? "No supported game found in that folder (it needs the game's .exe).");
+        }
+
+        void AddGame(GameInfo g, string problem)
+        {
+            if (g == null) { Say(problem, Bad); return; }
             Installer.RememberFolder(g.Dir); extra.Add(g);
             GameDiscovery.Invalidate();
-            for (int i = 0; i < games.Count; i++) if (games[i].Def == g.Def) games[i] = g;
+            ShowSelection(g);
             Say(DisplayName(g.Def) + " found.", Good);
+        }
+
+        void ShowSelection(GameInfo g)
+        {
+            for (int i = 0; i < games.Count; i++) if (games[i].Def == g.Def) games[i] = g;
         }
 
         protected override void Dispose(bool disposing)

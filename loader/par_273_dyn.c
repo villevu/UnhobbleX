@@ -326,7 +326,7 @@ static void ensure_pool(int helpers)
     while (g_nw < helpers && g_nw < DY_MAXW - 1) {
         Worker* w = &g_wk[g_nw]; w->slot = g_nw + 1; w->seen = g_gen; w->sleeping = 0;
         w->go = CreateEventA(NULL, FALSE, FALSE, NULL);
-        w->th = CreateThread(NULL, 1 << 16, worker_main, w, 0, NULL);
+        w->th = CreateThread(NULL, 256 << 10, worker_main, w, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);   // was the exe's 1 MB default reservation
         if (!w->th) break;
         ++g_nw;
     }

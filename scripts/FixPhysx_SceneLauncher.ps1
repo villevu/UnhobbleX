@@ -1,14 +1,21 @@
 param(
-    [ValidateSet('Arkham', 'ArkhamCity', 'BL2', 'ME', 'Cryo', 'Mafia2', 'Mafia2Demo', 'Metro2033', 'MetroLL')][string]$Game,
+    [ValidateSet('Alice', 'Arkham', 'ArkhamCity', 'BL2', 'ME', 'Cryo', 'CryoFull', 'Mafia2', 'Mafia2Demo', 'Metro2033', 'MetroLL')][string]$Game,
     [string]$SceneId,
     [string]$GameDirectory,
     [ValidateSet('window1080','window720','fullscreen')][string]$DisplayMode='window1080',
     [switch]$BackgroundLaunch,
+    [ValidateRange(0,32)][int]$VirtualDesktop = 0,   # 1..n: open the game window on that virtual desktop (windowed scenes; the loader moves it)
     [string]$RestoreDisplayRun,
     [ValidateRange(0, 3600)][int]$CloseAfterSeconds = 70,
     [int]$ControlPanelPid = 0,
+    [switch]$NoPanel,                          # do not start the control panel for the run (measurement runs; the scene does not need it)
     [ValidateSet('off','collision','all','enhanced','gpu')][string]$HookMode = 'all',   # gpu: same as off (older callers); CPU or GPU is the NVIDIA Control Panel's PhysX processor setting
     [ValidateRange(1,32)][int]$Threads = 8,
+    [ValidateRange(0,1000)][int]$MaxFps = 0,   # Alice: MadnessPatch's frame limit for the run (0 = as set; restored afterwards)
+    [string]$LoaderFlags = '',                 # Alice: extra loader flag files for the run, comma-separated (par_*.txt; backed up and removed afterwards)
+    [switch]$NoHighFpsFixes,                   # Alice: MadnessPatch's fixes for high frame rates off for the run (what lifting the frame limit alone would do)
+    [switch]$NoMadnessPatch,                   # Alice: MadnessPatch taken away for the run and put back afterwards (maps and chapter points)
+    [switch]$NoVsync,                          # Alice: UseVsync=False for the run (measurement runs above the monitor's rate)
     [switch]$RestartRunning,
     [int]$PreviousLauncherPid = 0,
     [string]$PreviousCleanupReceipt,
@@ -22,7 +29,9 @@ param(
     [string]$ReplayModes = 'off,all,enhanced',
     [string]$ModeSchedule,
     [switch]$Capture,                          # record each replay's game window with ffmpeg
-    [ValidateSet('default','off','0.5x','2x','3x','4x')][string]$MetroSsaa = 'default'
+    [ValidateSet('default','off','0.5x','2x','3x','4x')][string]$MetroSsaa = 'default',
+    [switch]$OwnFluid,                         # Metro: Last Light: arm UnhobbleX's own Mode 3 fluid for the run (Metro_TestScene.ps1 writes par_ll_ownfluid.txt)
+    [string]$OwnFluidOptions                   # its option lines, comma-separated (e.g. 'fast,hide 1')
 )
 $ErrorActionPreference = 'Stop'
 $UxRoot=if((Split-Path $PSScriptRoot -Leaf) -eq 'scripts'){Split-Path $PSScriptRoot}else{$PSScriptRoot}   # repo root in the source tree; the extracted copy keeps everything flat
@@ -32,13 +41,13 @@ if($RestoreDisplayRun) {
     $restoreRoot=[IO.Path]::GetFullPath($RestoreDisplayRun)
     $state=Get-Content -LiteralPath (Join-Path $restoreRoot 'manifest.json') -Raw|ConvertFrom-Json
     if([IO.Path]::GetFullPath($state.run) -ne $restoreRoot){throw 'Display recovery manifest does not match its folder.'}
-    foreach($name in @('Borderlands2','metro2033','MetroLL','mafia2','ShippingPC-BmGame','BatmanAC','MirrorsEdge','cryostasis')) {
+    foreach($name in @('Borderlands2','metro2033','MetroLL','mafia2','ShippingPC-BmGame','BatmanAC','MirrorsEdge','cryostasis','AliceMadnessReturns')) {
         foreach($p in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {try{if($p.Path -and [IO.Path]::GetDirectoryName($p.Path) -eq $state.game){throw 'Close the game before display recovery.'}}finally{$p.Dispose()}}
     }
     Restore-UnhobbleXDisplayRun $state
     Write-Output 'Original display-launch files restored.';exit 0
 }
-$display=Get-UnhobbleXSceneDisplay -Mode $DisplayMode -BackgroundLaunch:$BackgroundLaunch
+$display=Get-UnhobbleXSceneDisplay -Mode $DisplayMode -BackgroundLaunch:$BackgroundLaunch -VirtualDesktop $VirtualDesktop
 $cryoThreads = if ($PSBoundParameters.ContainsKey('Threads')) { @{ Threads = $Threads } } else { @{} }   # Cryostasis, Arkham City and both Metros: their own default (12) unless given
 if ($CleanupReceipt) { $env:UNHOBBLEX_SCENE_CLEANUP_RECEIPT = [IO.Path]::GetFullPath($CleanupReceipt) }
 $catalog = Get-Content -LiteralPath (Join-Path $UxRoot 'SceneCatalog.json') -Raw | ConvertFrom-Json
@@ -56,17 +65,41 @@ function Get-GameDirectory([string]$GameId) {
         $directory = Find-UnhobbleXGameDirectory -Game ME
         if ($directory) { return $directory }
     }
-    if ($GameId -eq 'Cryo') {                                            # not on Steam: the folders added in Games / install, then a demo folder beside this script
+    if ($GameId -in @('Cryo', 'CryoFull')) {                             # not on Steam: the folders added in Games / install, then where installers put them
         $candidates = @()
-        foreach ($list in @('UnhobbleX\folders.txt', 'FixPhysx\folders.txt')) {
-            $file = Join-Path ([Environment]::GetFolderPath('ApplicationData')) $list
+        $lists = @()
+        if ($env:UNHOBBLEX_DATA) { $lists += (Join-Path $env:UNHOBBLEX_DATA 'folders.txt') }   # the panel's own list (it publishes its data folder)
+        $lists += (Join-Path $UxRoot 'tools\UnhobbleX\UnhobbleX-data\folders.txt'), (Join-Path $UxRoot 'UnhobbleX-data\folders.txt')
+        foreach ($list in @('UnhobbleX\folders.txt', 'FixPhysx\folders.txt')) { $lists += (Join-Path ([Environment]::GetFolderPath('ApplicationData')) $list) }   # versions before 2026-12-10
+        foreach ($file in $lists) {
             if (Test-Path -LiteralPath $file) { $candidates += @(Get-Content -LiteralPath $file | Where-Object { $_.Trim() }) }
         }
-        $candidates += (Join-Path $UxRoot 'CryostasisTechDemo')
-        foreach ($dir in $candidates) { if ([IO.File]::Exists([IO.Path]::Combine($dir.Trim(), 'cryostasis.exe'))) { return [IO.Path]::GetFullPath($dir.Trim()) } }
-        throw 'Cryostasis Tech Demo not found. Add its folder in the control panel (Games / install, Add a game folder), then launch from Test scenes.'
+        if ($GameId -eq 'Cryo') { $candidates += (Join-Path $UxRoot 'CryostasisTechDemo') }
+        else {                                                           # the full game: GOG's registry key and folder, or the uninstall list (disc installs)
+            # .NET reads, one key at a time: Get-ChildItem stops the script at a broken registry link, whatever its ErrorAction
+            foreach ($view in @('Registry32', 'Registry64')) {
+                $hive = $null
+                try { $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view) } catch { continue }
+                foreach ($pair in @(@('SOFTWARE\GOG.com\Games', 'path', ''), @('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'InstallLocation', 'Cryostasis'))) {
+                    $parent = $null
+                    try { $parent = $hive.OpenSubKey($pair[0]); if (-not $parent) { continue }
+                        foreach ($name in $parent.GetSubKeyNames()) {
+                            try { $k = $parent.OpenSubKey($name); if ($k) { try { $p = $k.GetValue($pair[1]); if ($p -and (-not $pair[2] -or "$($k.GetValue('DisplayName'))" -match $pair[2])) { $candidates += "$p" } } finally { $k.Dispose() } } } catch { }
+                        }
+                    } catch { } finally { if ($parent) { $parent.Dispose() } }
+                }
+                $hive.Dispose()
+            }
+            foreach ($drive in [IO.DriveInfo]::GetDrives()) { if ($drive.DriveType -eq 'Fixed' -and $drive.IsReady) { $candidates += (Join-Path $drive.RootDirectory.FullName 'GOG Games\Cryostasis') } }
+        }
+        # the demo's launcher sits beside its exe; the full game has the same cryostasis.exe name without it
+        foreach ($dir in $candidates) {
+            $d = $dir.Trim(); if (-not $d -or -not [IO.File]::Exists([IO.Path]::Combine($d, 'cryostasis.exe'))) { continue }
+            if ([IO.File]::Exists([IO.Path]::Combine($d, 'TechDemoLauncher.exe')) -eq ($GameId -eq 'Cryo')) { return [IO.Path]::GetFullPath($d) }
+        }
+        throw "$(if ($GameId -eq 'Cryo') { 'Cryostasis Tech Demo' } else { 'Cryostasis' }) not found. Add its folder in the control panel (Games / install, Add a game folder), then launch from Test scenes."
     }
-    $folder = if ($GameId -eq 'BL2') { 'Borderlands 2\Binaries\Win32' } elseif($GameId -eq 'ME') {'mirrors edge\Binaries'} elseif($GameId -eq 'Mafia2') {'Mafia II\pc'} elseif($GameId -eq 'Metro2033') {'Metro 2033'} elseif($GameId -eq 'MetroLL') {'Metro Last Light'} elseif($GameId -eq 'ArkhamCity') {'Batman Arkham City GOTY\Binaries\Win32'} else { 'Batman Arkham Asylum GOTY\Binaries' }
+    $folder = if ($GameId -eq 'BL2') { 'Borderlands 2\Binaries\Win32' } elseif($GameId -eq 'Alice') {'Alice Madness Returns\Binaries\Win32'} elseif($GameId -eq 'ME') {'mirrors edge\Binaries'} elseif($GameId -eq 'Mafia2') {'Mafia II\pc'} elseif($GameId -eq 'Metro2033') {'Metro 2033'} elseif($GameId -eq 'MetroLL') {'Metro Last Light'} elseif($GameId -eq 'ArkhamCity') {'Batman Arkham City GOTY\Binaries\Win32'} else { 'Batman Arkham Asylum GOTY\Binaries' }
     $libraries = [Collections.Generic.List[string]]::new()
     try {
         $steamPath = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Valve\Steam').SteamPath
@@ -82,7 +115,7 @@ function Get-GameDirectory([string]$GameId) {
     } catch { }
     $programFiles = [Environment]::GetFolderPath('ProgramFilesX86')
     if ($programFiles) { $libraries.Add((Join-Path $programFiles 'Steam')) }
-    $exe = if ($GameId -eq 'BL2') { 'Borderlands2.exe' } elseif($GameId -eq 'ME') {'MirrorsEdge.exe'} elseif($GameId -eq 'Mafia2') {'mafia2.exe'} elseif($GameId -eq 'Metro2033') {'metro2033.exe'} elseif($GameId -eq 'MetroLL') {'MetroLL.exe'} elseif($GameId -eq 'ArkhamCity') {'BatmanAC.exe'} else { 'ShippingPC-BmGame.exe' }
+    $exe = if ($GameId -eq 'BL2') { 'Borderlands2.exe' } elseif($GameId -eq 'Alice') {'AliceMadnessReturns.exe'} elseif($GameId -eq 'ME') {'MirrorsEdge.exe'} elseif($GameId -eq 'Mafia2') {'mafia2.exe'} elseif($GameId -eq 'Metro2033') {'metro2033.exe'} elseif($GameId -eq 'MetroLL') {'MetroLL.exe'} elseif($GameId -eq 'ArkhamCity') {'BatmanAC.exe'} else { 'ShippingPC-BmGame.exe' }
     foreach ($library in $libraries) {
         $dir = [IO.Path]::Combine($library, 'steamapps\common\' + $folder)
         if ([IO.File]::Exists([IO.Path]::Combine($dir, $exe))) { return $dir }
@@ -96,6 +129,7 @@ function Get-Panel {
 }
 
 function Start-Panel {
+    if ($NoPanel) { return $null }
     $panel = Get-Panel
     if ($panel) { return $panel }
     if ($ControlPanelPid -gt 0) { return $null } # the caller closed its panel; do not create another one
@@ -167,6 +201,9 @@ function Clear-UnhobbleXPhysXProcessorRequest([string]$Directory) {
 
 function Invoke-Scene([string]$GameId, [string]$Id) {
     $scene = Get-Scene $GameId $Id
+    if ($GameId -eq 'CryoFull' -and $scene.Route -eq 'normal' -and $DisplayMode -eq 'fullscreen') {   # the windowed normal start: fullscreen is plain Play
+        $DisplayMode = 'window1080'; $display = Get-UnhobbleXSceneDisplay -Mode $DisplayMode -BackgroundLaunch:$BackgroundLaunch -VirtualDesktop $VirtualDesktop
+    }
     if ($MetroSsaa -ne 'default' -and ($GameId -ne 'MetroLL' -or $scene.Route -notlike 'map:*')) {
         throw 'SSAA levels are available for Metro: Last Light level scenes.'
     }
@@ -176,11 +213,13 @@ function Invoke-Scene([string]$GameId, [string]$Id) {
     if ($GameId -in @('Metro2033','MetroLL') -and ($RecordTrack -or $ModeSchedule -or $Capture -or ($ReplayTrack -and ($GameId -ne 'MetroLL' -or $scene.Route -notlike 'map:*')))) {
         throw 'Metro supports only fire takes, and only in Metro: Last Light level scenes.'
     }
+    if (($OwnFluid -or $OwnFluidOptions) -and $GameId -ne 'MetroLL') { throw 'The own fluid switch of this launcher is for Metro: Last Light.' }
+    $ownFluidArgs = if ($OwnFluid) { @{ OwnFluid = $true; OwnFluidOptions = $OwnFluidOptions } } elseif ($OwnFluidOptions) { throw '-OwnFluidOptions needs -OwnFluid.' } else { @{} }
     $dir = Get-GameDirectory $GameId
     $processor = Get-UnhobbleXPhysXProcessor
     if ($HookMode -eq 'gpu') { $HookMode = 'off' }      # (this function's copy) older callers' GPU runs: the hook starts off.  A game that really gets the GPU has its hook switched off by the loader
                                                         # (a game the card cannot run on the GPU, an RTX 50 card with a game outside NVIDIA's list, falls back to the CPU despite the setting, and then keeps the chosen mode)
-    $exeName = if ($GameId -eq 'BL2') { 'Borderlands2.exe' } elseif($GameId -eq 'ME') {'MirrorsEdge.exe'} elseif ($GameId -eq 'Cryo') { 'cryostasis.exe' } elseif($GameId -in @('Mafia2','Mafia2Demo')) {'mafia2.exe'} elseif($GameId -eq 'Metro2033') {'metro2033.exe'} elseif($GameId -eq 'MetroLL') {'MetroLL.exe'} elseif($GameId -eq 'ArkhamCity') {'BatmanAC.exe'} else { 'ShippingPC-BmGame.exe' }
+    $exeName = if ($GameId -eq 'BL2') { 'Borderlands2.exe' } elseif($GameId -eq 'Alice') {'AliceMadnessReturns.exe'} elseif($GameId -eq 'ME') {'MirrorsEdge.exe'} elseif ($GameId -in @('Cryo','CryoFull')) { 'cryostasis.exe' } elseif($GameId -in @('Mafia2','Mafia2Demo')) {'mafia2.exe'} elseif($GameId -eq 'Metro2033') {'metro2033.exe'} elseif($GameId -eq 'MetroLL') {'MetroLL.exe'} elseif($GameId -eq 'ArkhamCity') {'BatmanAC.exe'} else { 'ShippingPC-BmGame.exe' }
     $exe = Join-Path $dir $exeName
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Game executable not found: $exe" }
     if ($GameId -eq 'BL2') {
@@ -201,7 +240,21 @@ function Invoke-Scene([string]$GameId, [string]$Id) {
     Write-Output ("Display: "+$display.Label)
     Write-Output $(if($display.BackgroundLaunch){'Window opens behind other apps without taking focus.'}else{'Window opens in front.'})
     try {
-    if(!$DryRun){$displayRun=Start-UnhobbleXDisplayRun $dir (Join-Path $UxRoot 'loader\PhysXLoader.dll') $display;Clear-UnhobbleXPhysXProcessorRequest $dir}
+    $loaderDir=if($GameId -eq 'Alice'){Join-Path $dir 'PhysXLocal'}else{$dir}   # Alice loads PhysXLoader.dll from Binaries\Win32\PhysXLocal: the loader and its files go there
+    # Launch-only controls. Only force these when the whole run overrides stock.
+    # Per-mode settings stay live in the loader where the engine exposes a runtime switch.
+    $rateWord=1
+    $rateFile=Join-Path $loaderDir 'unhobblex_fps.txt'
+    if ((Test-Path -LiteralPath $rateFile) -and ((Get-Content -LiteralPath $rateFile -Raw) -match '^UX1 (\d{1,4})\s*$')) { $rateWord=[int]$Matches[1] }
+    $forcedRate=if ($rateWord -band 2048) { $rateWord -band 1023 } else { 0 }
+    if ($env:PXPAR_FRAME_BENCH -match '^\d{4}$' -and ([int]$env:PXPAR_FRAME_BENCH -band 4096)) {
+        $forcedRate=[int]$env:PXPAR_FRAME_BENCH -band 1023
+    }
+    if ($GameId -eq 'Alice' -and !$MaxFps -and $forcedRate) {
+        # The protected scene enables MadnessPatch's fixed 30 Hz physics. Keep its tested gameplay ceiling.
+        $MaxFps=120
+    }
+    if(!$DryRun){$displayRun=Start-UnhobbleXDisplayRun $loaderDir (Join-Path $UxRoot 'loader\PhysXLoader.dll') $display;Clear-UnhobbleXPhysXProcessorRequest $loaderDir}
     Write-Output '[scene-launch-ready]'
     if ($scene.Kind -in @('MafiaBenchmark','MafiaDemoStreet','MafiaDemoYard')) {
         $street=$scene.Kind -eq 'MafiaDemoStreet'
@@ -215,6 +268,7 @@ function Invoke-Scene([string]$GameId, [string]$Id) {
     }
     if ($GameId -eq 'ArkhamCity') {
         $route = $scene.Route
+        if (!$forcedRate) { $route=$route.Replace('?DisableFrameSmoothing','') }
         if ($route -notmatch '^batentry\?Area=benchmark_01,') { throw 'Unsupported Arkham City benchmark route.' }
         if (-not $DryRun) { [void](Start-Panel) }
         $segment = if ($SegmentStopFile) { @{SegmentStopFile=$SegmentStopFile} } else { @{} }
@@ -225,13 +279,35 @@ function Invoke-Scene([string]$GameId, [string]$Id) {
     }
     if ($GameId -in @('Metro2033', 'MetroLL')) {
         if (-not $DryRun) { [void](Start-Panel) }
-        & (Join-Path $PSScriptRoot 'Metro_TestScene.ps1') -Game $GameId -GameDirectory $dir -DisplayMode $DisplayMode -Route $scene.Route -Seconds (Get-UnhobbleXSceneLimit $CloseAfterSeconds $scene.MinimumSeconds) -StartMode $(if ($HookMode -eq 'off') { 'off' } elseif ($HookMode -eq 'enhanced' -and $GameId -eq 'MetroLL') { 'enhanced' } else { 'exact' }) @cryoThreads -DryRun:$DryRun -MetroSsaa $MetroSsaa -ReplayTrack $ReplayTrack
+        & (Join-Path $PSScriptRoot 'Metro_TestScene.ps1') -Game $GameId -GameDirectory $dir -DisplayMode $DisplayMode -Route $scene.Route -Seconds (Get-UnhobbleXSceneLimit $CloseAfterSeconds $scene.MinimumSeconds) -StartMode $(if ($HookMode -eq 'off') { 'off' } elseif ($HookMode -eq 'enhanced' -and $GameId -eq 'MetroLL') { 'enhanced' } else { 'exact' }) @cryoThreads -DryRun:$DryRun -MetroSsaa $MetroSsaa -ReplayTrack $ReplayTrack @ownFluidArgs
         return
     }
-    if ($GameId -eq 'Cryo') {
-        if ($scene.Route -ne 'benchmark') { throw 'Unsupported Cryostasis test route.' }
+    if ($GameId -eq 'Alice') {
+        # map:<map> boots straight into a story map; point:<chapter>:<point>:<none|pepper>[:<settle s>] loads a chapter point through Chapter Select
+        if ($scene.Kind -eq 'AliceMap' -and $scene.Route -match '^map:(Chapter[1-6](_[LW][1-3])?_P)$') { $aliceRoute = @{ Map = $Matches[1] } }
+        elseif ($scene.Kind -eq 'AlicePoint' -and $scene.Route -match '^point:([1-6]):(\d{1,2}):(none|pepper)(?::(\d{1,3}))?(?:@(-?\d+,-?\d+,-?\d+,-?\d+))?$') {   # @x,y,z,yaw: BugItGo there after the load
+            $aliceRoute = @{ Chapter = [int]$Matches[1]; Point = [int]$Matches[2]; Fire = $Matches[3] }
+            if ($Matches[4]) { $aliceRoute.SettleSeconds = [int]$Matches[4] }
+            if ($Matches[5]) { $aliceRoute.Teleport = $Matches[5] }
+        } elseif ($scene.Kind -eq 'AlicePoint' -and $scene.Route -match '^save:([A-Za-z0-9_-]+):(none|pepper)(?::(\d{1,3}))?(?::up(\d))?$') {   # save:<data folder>:<fire>[:<settle s>][:up<n>] continues a kept save
+            $aliceRoute = @{ SaveProfile = $Matches[1]; Fire = $Matches[2] }
+            if ($Matches[3]) { $aliceRoute.SettleSeconds = [int]$Matches[3] }
+            if ($Matches[4]) { $aliceRoute.ContinueUp = [int]$Matches[4] }
+        } else { throw 'Unsupported Alice: Madness Returns scene route.' }
         if (-not $DryRun) { [void](Start-Panel) }
-        & (Join-Path $PSScriptRoot 'Cryo_TestScene.ps1') -GameDirectory $dir -DisplayMode $DisplayMode -Seconds (Get-UnhobbleXSceneLimit $CloseAfterSeconds $scene.MinimumSeconds) -StartMode $(if ($HookMode -eq 'off') { 'off' } else { 'exact' }) @cryoThreads -DryRun:$DryRun
+        & (Join-Path $PSScriptRoot 'Alice_TestScene.ps1') -GameDirectory $dir -DisplayMode $DisplayMode @aliceRoute -Seconds (Get-UnhobbleXSceneLimit $CloseAfterSeconds $scene.MinimumSeconds) -StartMode $(if ($HookMode -eq 'off') { 'off' } elseif ($HookMode -eq 'enhanced') { 'enhanced' } else { 'exact' }) @cryoThreads -MaxFps $MaxFps -NoHighFpsFixes:$NoHighFpsFixes -NoMadnessPatch:$NoMadnessPatch -NoVsync:$NoVsync -LoaderFlags $LoaderFlags -Measure:$Diagnostics -DryRun:$DryRun
+        return
+    }
+    if ($GameId -in @('Cryo', 'CryoFull')) {
+        $cryoArea = @{}
+        if ($GameId -eq 'Cryo') { if ($scene.Route -ne 'benchmark') { throw 'Unsupported Cryostasis Tech Demo test route.' } }
+        elseif ($scene.Route -match '^map:(bios\d{2}a?)(?:@([A-Za-z0-9_]+))?$') {                 # a new game started in that area, at its start or at a named spawn point
+            $cryoArea = @{ Area = $Matches[1] }; if ($Matches[2]) { $cryoArea.Spawn = $Matches[2] }
+        }
+        elseif ($scene.Route -eq 'normal') { $cryoArea = @{ Normal = $true } }                     # the game's own start to its main menu, in a window
+        else { throw 'Unsupported Cryostasis test route.' }
+        if (-not $DryRun) { [void](Start-Panel) }
+        & (Join-Path $PSScriptRoot 'Cryo_TestScene.ps1') -GameDirectory $dir @cryoArea -DisplayMode $DisplayMode -VirtualDesktop $(if ($DisplayMode -eq 'fullscreen') { 0 } else { $VirtualDesktop }) -Seconds (Get-UnhobbleXSceneLimit $CloseAfterSeconds $scene.MinimumSeconds) -StartMode $(if ($HookMode -eq 'off') { 'off' } else { 'exact' }) @cryoThreads -DryRun:$DryRun
         return
     }
     if($GameId -eq 'ME') {
@@ -240,7 +316,7 @@ function Invoke-Scene([string]$GameId, [string]$Id) {
         if(!$flyby -and $scene.Route -notin @('factory_p?LoadCheckpoint=Pursuit_chase','Stormdrain_p?LoadCheckpoint=Container','cranes_p?LoadCheckpoint=SP03_Office_01','convoy_p?LoadCheckpoint=Atrium_soft_cp','Scraper_p?LoadCheckpoint=Server_room')){throw 'Unsupported Mirror''s Edge test route.'}
         if(-not $DryRun){[void](Start-Panel)}
         $startMode=if($HookMode -eq 'off'){'off'}elseif($HookMode -eq 'enhanced'){'enhanced'}else{'exact'}
-        & (Join-Path $PSScriptRoot 'ME_TestMode3.ps1') -GameDirectory $dir -DisplayMode $DisplayMode -Map $scene.Route -Seconds (Get-UnhobbleXSceneLimit $CloseAfterSeconds $scene.MinimumSeconds) -StartMode $startMode -Flyby:$flyby -DryRun:$DryRun
+        & (Join-Path $PSScriptRoot 'ME_TestMode3.ps1') -GameDirectory $dir -DisplayMode $DisplayMode -Map $scene.Route -VirtualDesktop $(if ($DisplayMode -eq 'fullscreen') { 0 } else { $VirtualDesktop }) -Seconds (Get-UnhobbleXSceneLimit $CloseAfterSeconds $scene.MinimumSeconds) -StartMode $startMode -Threads $Threads -Flyby:$flyby -DryRun:$DryRun
         return
     }
     if ($scene.Kind -eq 'BL2Benchmark') {
@@ -284,14 +360,16 @@ function Invoke-Scene([string]$GameId, [string]$Id) {
         return
     }
     if ($GameId -eq 'Arkham') {
-        & (Join-Path $PSScriptRoot 'ArkhamGOTY_Benchmark_Direct_TEST.ps1') -GameDirectory $dir -DisplayMode $DisplayMode -BackgroundLaunch:$BackgroundLaunch -LaunchUrl $scene.Route -SceneLabel $scene.Name -CloseAfterSeconds $CloseAfterSeconds -ControlPanelPid $ControlPanelPid
+        $launchRoute=$scene.Route
+        if (!$forcedRate) { $launchRoute=$launchRoute.Replace('?DisableFrameSmoothing','') }
+        & (Join-Path $PSScriptRoot 'ArkhamGOTY_Benchmark_Direct_TEST.ps1') -GameDirectory $dir -DisplayMode $DisplayMode -BackgroundLaunch:$BackgroundLaunch -LaunchUrl $launchRoute -SceneLabel $scene.Name -CloseAfterSeconds $CloseAfterSeconds -ControlPanelPid $ControlPanelPid
         return
     }
 
 
     } finally {
         if($displayRun){
-            $profileRestored=($scene.Kind -notin @('BL2Benchmark','MEFlyby','MafiaBenchmark','MafiaDemoStreet','MafiaDemoYard') -or !$CleanupReceipt -or
+            $profileRestored=($scene.Kind -notin @('BL2Benchmark','MEFlyby','MafiaBenchmark','MafiaDemoStreet','MafiaDemoYard','AliceMap','AlicePoint') -or !$CleanupReceipt -or
                 ([IO.File]::Exists($CleanupReceipt) -and [IO.File]::ReadAllText($CleanupReceipt).Trim() -eq 'complete'))
             if($CleanupReceipt -and [IO.File]::Exists($CleanupReceipt)){[IO.File]::Delete($CleanupReceipt)}
             Restore-UnhobbleXDisplayRun $displayRun
@@ -310,11 +388,11 @@ if ($DryRun) { throw 'Choose -Game and -SceneId when using -DryRun.' }
 # One key selects a game or scene; no Enter key is needed.
 while ($true) {
     Clear-Host
-    Write-Host "UnhobbleX - PhysX test scenes`n`n  1. Batman: Arkham Asylum GOTY`n  2. Borderlands 2`n  3. Mirror's Edge`n  4. Cryostasis Tech Demo`n  5. Mafia II Classic`n  6. Metro 2033`n  7. Metro: Last Light`n  8. Batman: Arkham City GOTY`n  9. Mafia II Public Demo`n  Q. Quit`n"
+    Write-Host "UnhobbleX - PhysX test scenes`n`n  1. Batman: Arkham Asylum GOTY`n  2. Borderlands 2`n  3. Mirror's Edge`n  4. Cryostasis Tech Demo`n  C. Cryostasis`n  5. Mafia II Classic`n  6. Metro 2033`n  7. Metro: Last Light`n  8. Batman: Arkham City GOTY`n  9. Mafia II Public Demo`n  A. Alice: Madness Returns`n  Q. Quit`n"
     Write-Host 'Choose a game: ' -NoNewline
     $key = [Console]::ReadKey($true).KeyChar.ToString().ToUpperInvariant()
     if ($key -eq 'Q') { exit 0 }
-    $gameId = if ($key -eq '1') { 'Arkham' } elseif ($key -eq '2') { 'BL2' } elseif ($key -eq '3') {'ME'} elseif ($key -eq '4') { 'Cryo' } elseif ($key -eq '5') { 'Mafia2' } elseif ($key -eq '6') { 'Metro2033' } elseif ($key -eq '7') { 'MetroLL' } elseif ($key -eq '8') { 'ArkhamCity' } elseif ($key -eq '9') { 'Mafia2Demo' } else { continue }
+    $gameId = if ($key -eq '1') { 'Arkham' } elseif ($key -eq '2') { 'BL2' } elseif ($key -eq '3') {'ME'} elseif ($key -eq '4') { 'Cryo' } elseif ($key -eq '5') { 'Mafia2' } elseif ($key -eq '6') { 'Metro2033' } elseif ($key -eq '7') { 'MetroLL' } elseif ($key -eq '8') { 'ArkhamCity' } elseif ($key -eq '9') { 'Mafia2Demo' } elseif ($key -eq 'A') { 'Alice' } elseif ($key -eq 'C') { 'CryoFull' } else { continue }
     $scenes = @($catalog | Where-Object { $_.Game -eq $gameId })
     Clear-Host
     Write-Host "UnhobbleX - $gameId test scenes`n"

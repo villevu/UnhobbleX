@@ -14,7 +14,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "release/source-files.txt"
-PUBLIC_DOCS = {"README.md", "DEVELOPMENT.md"}
+PUBLIC_DOCS = {"README.md", "DEVELOPMENT.md", "CONTRIBUTING.md"}
 # The panel embeds no programs or scripts: the loader, the scene scripts and the mini-game ship as plain files in this folder next to
 # UnhobbleX.exe, in the source tree's layout (AppFiles in tools/UnhobbleX/DataFolder.cs finds them).
 APP_FOLDER = "UnhobbleX-files"
@@ -32,10 +32,10 @@ MINIGAME_FILES = {
     "assets/branding/unhobblex.ico": "assets/branding/unhobblex.ico",
     JOLT_LICENSE: JOLT_LICENSE,
 }
-# Exported to the public repository but left out of both downloads, and so out of the build: the Mirror's Edge quick launch edits the game's
-# start-up code in memory, which antivirus heuristics flag in any archive that carries it. The panel treats it as optional
-# (OptionalSceneFiles in Scenes.cs); a player can add it back from the repository.
-REPOSITORY_ONLY = {"tools/me_quick_launch.ps1"}
+# Never published: the Mirror's Edge quick launch edits the game's start-up code in memory, which antivirus heuristics flag in any archive
+# that carries it, GitHub's automatic source archives included. It stays a tool of the private development checkout; the scenes start
+# through TdEngine.ini. read_manifest refuses it, so neither a release nor tools/sync_public_preview.py can export it.
+PRIVATE_ONLY = {"tools/me_quick_launch.ps1"}
 # Embedded resources that would make the panel write programs or scripts out of itself.
 PAYLOAD_SUFFIXES = (".dll", ".exe", ".ps1", ".psm1", ".cs", ".bat", ".cmd", ".py", ".js", ".vbs")
 
@@ -61,9 +61,12 @@ def read_manifest(data):
              if line.strip() and not line.lstrip().startswith("#")]
     if not names or len({n.casefold() for n in names}) != len(names):
         raise ReleaseError("The source manifest is empty or contains duplicate paths.")
+    private = {n.casefold() for n in PRIVATE_ONLY} & {n.casefold() for n in names}
+    if private:
+        raise ReleaseError("The source manifest lists private development files: " + ", ".join(sorted(private)))
     docs = {n for n in names if n.lower().endswith(".md")}
     if docs != PUBLIC_DOCS:
-        raise ReleaseError("Public documentation must be exactly README.md and DEVELOPMENT.md.")
+        raise ReleaseError("Public documentation must be exactly README.md, DEVELOPMENT.md and CONTRIBUTING.md.")
     required = {MANIFEST, "LICENSE", "loader/build.bat", "tools/UnhobbleX/build.bat",
                 "tools/audit_public_release.py", "tools/release.py",
                 "loader/par_overlay_font.LICENSE.txt", "release/run_checks.ps1",
@@ -127,7 +130,7 @@ def validate_doc_links(files, documents):
     for name in documents:
         text = files[name].decode("utf-8-sig")
         targets = re.findall(r"!?\[[^\]]*\]\(([^\s)]+)\)", text)
-        targets += re.findall(r'<(?:img|a)\b[^>]*(?:src|href)="([^"]+)"', text)
+        targets += re.findall(r'<(?:img|a|source)\b[^>]*(?:src|href|srcset)="([^"]+)"', text)
         for target in targets:
             if target.startswith(("https://", "http://", "mailto:")):
                 continue
@@ -144,8 +147,9 @@ def download_guide(data):
     """Same canonical guide; adapt source-only links for the small Windows ZIP."""
     text = data.decode("utf-8-sig")
     # Centred image paragraphs (the logo, screenshots and their captions, and the video's picture, which is a link) are
-    # one line each; the ZIP has no images.
-    text = re.sub(r'^<p align="center">(?:<a [^>\n]*>)?<img [^\n]+</p>[ \t]*(?:\r?\n)*', "", text, flags=re.M)
+    # one line each, the banner a <picture> with a light and a dark version; the ZIP has no images.
+    text = re.sub(r'^<p align="center">(?:<a [^>\n]*>)?(?:<picture>(?:<source [^>\n]*>)*)?<img [^\n]+</p>[ \t]*(?:\r?\n)*', "",
+                  text, flags=re.M)
     if not text.startswith("#"):
         # The README opens with its banner image instead of a title; the ZIP's copy gets the name as its title.
         newline = "\r\n" if "\r\n" in text else "\n"
@@ -270,6 +274,12 @@ def archive(path, files, prefix):
             output.writestr(prefix + "/" + safe_name(name), data)
 
 
+def write_checksums(folder):
+    """SHA256SUMS.txt for the files in folder. Bytes, not text: Windows line ends would make `sha256sum -c` fail on Linux."""
+    sums = "".join(digest(p.read_bytes()) + "  " + p.name + "\n" for p in sorted(folder.iterdir()))
+    (folder / "SHA256SUMS.txt").write_bytes(sums.encode("ascii"))
+
+
 def stage_game(guard, build, private, exe, target, flag, label):
     """Copy one prebuilt mini-game exe into the build tree after scanning it; returns its bytes (or None)."""
     if not exe:
@@ -285,9 +295,21 @@ def stage_game(guard, build, private, exe, target, flag, label):
     return data
 
 
-def prepare(root, output, version, ref=None, standalone_exe=None):
+def test_gate(root, build, panel, private, env, enabled=True):
+    """The development checkout's offline test gate (tools/test_gate.py, not part of the public source) on this candidate's own
+    sources, loader and panel. A failure stops the release like any other check."""
+    if not enabled:
+        return "skipped (--no-test-gate)"
+    gate = root / "tools/test_gate.py"
+    if not gate.is_file():
+        return "not in this source tree"
+    run([sys.executable, "-B", str(gate), "--source", str(build), "--loader", str(build / "loader/PhysXLoader.dll"),
+         "--panel", str(panel), "--out", str(private / "test-gate")], root, private / "test-gate.log", env)
+    return "passed"
+
+
+def prepare(root, output, version, ref=None, standalone_exe=None, run_test_gate=True):
     files, origin = snapshot(root, ref)
-    files = {name: data for name, data in files.items() if name not in REPOSITORY_ONLY}
     source_hash, inventory = fingerprint(files)
     numeric, informational = versions(version, source_hash)
     if os.name != "nt":
@@ -349,15 +371,17 @@ def prepare(root, output, version, ref=None, standalone_exe=None):
         build / "scripts", private / "python-checks.log", env)
     run([ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
          str(build / "release/run_checks.ps1")], build, private / "windows-checks.log", env)
+    gate = test_gate(root, build, panel, private, env, run_test_gate)
     shipped = app_files(build, standalone is not None)
     metadata = {"version": version, "file_version": numeric, "source_sha256": source_hash,
                 "source": origin, "public_documents": sorted(PUBLIC_DOCS),
-                "source_file_count": len(files), "repository_only": sorted(REPOSITORY_ONLY),
+                "source_file_count": len(files),
                 "executable_sha256": digest(panel.read_bytes()),
                 "embedded_resource_count": len(resource_inputs(build)),
                 "app_file_count": len(shipped),
                 "standalone_exe_sha256": digest(standalone) if standalone else None,
-                "checks": "passed; clean-machine and real-game validation remain manual"}
+                "checks": "passed; clean-machine and real-game validation remain manual",
+                "test_gate": gate}
     binary = {"UnhobbleX.exe": panel.read_bytes(), "README.md": download_guide(files["README.md"]),
               "LICENSE": files["LICENSE"],
               "THIRD_PARTY_NOTICES.txt": notices(files),
@@ -372,13 +396,13 @@ def prepare(root, output, version, ref=None, standalone_exe=None):
     archive(pending / ("UnhobbleX-" + version + "-source.zip"), files, "UnhobbleX-" + version + "-source")
     archive(pending / ("UnhobbleX-" + version + "-windows.zip"), binary, "UnhobbleX-" + version)
     scan(guard, {p.name: p.read_bytes() for p in pending.iterdir()}, private / "archive-privacy.json", artifact=True)
-    sums = "".join(digest(p.read_bytes()) + "  " + p.name + "\n" for p in sorted(pending.iterdir()))
-    (pending / "SHA256SUMS.txt").write_text(sums)
+    write_checksums(pending)
     pending.rename(output / "artifacts")
-    print("Prepared " + str(len(files)) + " source files with exactly two public docs.")
+    print("Prepared " + str(len(files)) + " source files with exactly three public docs.")
     print("New repository files: " + str(source))
     print("Manual upload files: " + str(output / "artifacts"))
     print("Local logs/builds only: " + str(private))
+    print("Test gate: " + gate)
     print("Nothing was published. Review the candidate and complete game/setup validation before release.")
     return metadata
 
@@ -390,6 +414,7 @@ def main():
     origin.add_argument("--ref", help="Reviewed commit or tag; its own manifest and files are used")
     origin.add_argument("--working-tree", action="store_true", help="Explicitly include uncommitted allowed files for local review")
     parser.add_argument("--output", type=Path, help="New output directory; existing directories are never reused")
+    parser.add_argument("--no-test-gate", action="store_true", help="Skip the development checkout's offline test gate (recorded in release.json)")
     parser.add_argument("--standalone-exe", type=Path, help="Prebuilt StandalonePlayground.exe (the Jolt mini-game) to ship in UnhobbleX-files for the Mini-game tab; it is scanned and its hash recorded")
     args = parser.parse_args()
     try:
@@ -397,7 +422,7 @@ def main():
         output = (args.output or ROOT / "dist/releases" / args.version).resolve()
         if ROOT.resolve().is_relative_to(output):
             raise ReleaseError("The output cannot contain the project directory.")
-        prepare(ROOT, output, args.version, args.ref, args.standalone_exe)
+        prepare(ROOT, output, args.version, args.ref, args.standalone_exe, not args.no_test_gate)
     except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
         print("BLOCKED: " + str(error), file=sys.stderr)
         return 1

@@ -256,7 +256,8 @@ static class ModeSwitchTest
         Check(offClass.Success, "found the panel's Off class");
         string[] names = { "Game", "HookOk", "Enabled", "Threads", "OverlayMode", "OverlayStatus", "EffectsMode", "EffectsStatus", "EffectsMultiplier", "EffectsSchema", "EffectsBackend", "EffectsCaps", "EffectsActiveCaps",
                            "EffectsPerfFlags", "EffectsControllerMs", "EffectsApplyMs", "EffectsDiscoverMs", "EffectsGpuSimMs", "EffectsGpuRenderMs", "EffectsSpriteModules", "EffectsGooLods", "EffectsBatchEmitters",
-                           "EffectsParameterWrites", "EffectsSmoothedFrameMs", "SoundSchema", "SoundMuted", "EffectsPromax", "PhysXProcessor" };
+                           "EffectsParameterWrites", "EffectsSmoothedFrameMs", "SoundSchema", "SoundMuted", "EffectsPromax", "PhysXProcessor",
+                           "RateSchema", "RatePolicy", "RateBench", "RateApplied", "RateEngine", "RateSync" };
         foreach (string n in names)
         {
             Match c = Regex.Match(offClass.Groups[1].Value, @"\b" + n + @"\s*=\s*0x([0-9A-Fa-f]+)");
@@ -281,7 +282,7 @@ static class ModeSwitchTest
     static void TestGpu()
     {
         const int known = Processor.Known, gpu = Processor.Known | Processor.Gpu;
-        foreach (int game in new[] { GameId.Metro, GameId.Borderlands2, GameId.Arkham, GameId.ArkhamCity, GameId.Mafia2, GameId.MirrorsEdge, GameId.Cryostasis })
+        foreach (int game in new[] { GameId.Metro, GameId.Borderlands2, GameId.Arkham, GameId.ArkhamCity, GameId.Mafia2, GameId.MirrorsEdge, GameId.Cryostasis, GameId.Alice })
         foreach (int status in new[] { EffectsStatus.Absent, EffectsStatus.Ready, EffectsStatus.Active, EffectsStatus.Failed })
         foreach (int mode in new[] { 0, 1, 2, 3 })
         {
@@ -330,7 +331,7 @@ static class ModeSwitchTest
 
     static int Main()
     {
-        foreach (int game in new[] { GameId.Metro, GameId.Borderlands2, GameId.Arkham, GameId.ArkhamCity, GameId.Mafia2, GameId.MirrorsEdge, GameId.Cryostasis })
+        foreach (int game in new[] { GameId.Metro, GameId.Borderlands2, GameId.Arkham, GameId.ArkhamCity, GameId.Mafia2, GameId.MirrorsEdge, GameId.Cryostasis, GameId.Alice })
         foreach (int status in new[] { EffectsStatus.Absent, EffectsStatus.Ready, EffectsStatus.Active, EffectsStatus.Failed })
         foreach (int mode in new[] { 0, 1, 2, 3 }) {
             bool enhanced = ModeView.OffersEnhanced(game, status), proMax = enhanced && ModeView.OffersProMax(game);
@@ -351,9 +352,17 @@ static class ModeSwitchTest
         Check(arkham.Offers(PhysMode.Enhanced) && arkham.Selected == PhysMode.Enhanced && arkham.Note.Contains("adaptive cloth"), "Arkham exposes its native cloth preview");
         Check(!arkham.Note.Contains("goo") && !arkham.Note.Contains("debris") && !arkham.Note.Contains("50 FPS"), "Arkham does not advertise other games' effects");
         Check(!ModeView.OffersEnhanced(GameId.Arkham, EffectsStatus.Absent) && !ModeView.OffersEnhanced(GameId.Arkham, EffectsStatus.Failed), "Arkham requires validated native capability");
+        foreach (int batman in new[] { GameId.Arkham, GameId.ArkhamCity }) {
+            var top = ModeView.From(true, true, batman, 1, 1, EffectsStatus.Active, null, 1);
+            Check(!top.Offers(PhysMode.ProMax) && top.Selected == PhysMode.Enhanced && top.Step(1) == PhysMode.Enhanced,
+                  "Both Batman games stop at UnhobbleX+ even with a stale Max request");
+        }
         var city = ModeView.From(true, true, GameId.ArkhamCity, 1, 1, EffectsStatus.Active, Sample());
         Check(city.Offers(PhysMode.Enhanced) && city.Selected == PhysMode.Enhanced && city.Note.Contains("experimental") && city.Note.Contains("dense smoke") && city.Note.Contains("reduces cloth update frequency when frame rate allows") && city.Note.Contains("gameplay can change"), "Arkham City explains the experimental smoke, cloth and gameplay changes");
         Check(!ModeView.OffersEnhanced(GameId.ArkhamCity, EffectsStatus.Absent) && !ModeView.OffersEnhanced(GameId.ArkhamCity, EffectsStatus.Failed) && !ModeView.OffersProMax(GameId.ArkhamCity), "Arkham City requires a ready cloth hook and does not offer Max");
+        var alice = ModeView.From(true, true, GameId.Alice, 1, 1, EffectsStatus.Ready, null, 1);
+        Check(alice.Offers(PhysMode.Enhanced) && alice.Selected == PhysMode.Enhanced && !alice.Offers(PhysMode.ProMax) && alice.Note.Contains("black goo") && alice.Note.Contains("unified physics core") && alice.Note.Contains("30 FPS limit"), "Alice offers UnhobbleX+ for the frame rate and the goo, and names the switch the goo needs");
+        Check(!ModeView.OffersEnhanced(GameId.Alice, EffectsStatus.Absent), "Alice without its createFluid hook stops at UnhobbleX");
         Console.WriteLine(failed == 0 ? "mode_switch_test: " + checks + " checks passed" : "mode_switch_test: " + failed + " of " + checks + " checks FAILED");
         return failed == 0 ? 0 : 1;
     }

@@ -139,7 +139,7 @@ static void ensure_pool(int helpers)
     while (g_nw < helpers && g_nw + 1 < g_ncopies) {
         Worker* w = &g_w[g_nw]; w->id = g_nw + 1;
         w->go = CreateEventA(NULL, FALSE, FALSE, NULL); w->done = CreateEventA(NULL, FALSE, FALSE, NULL);
-        w->th = CreateThread(NULL, 1 << 20, worker_main, w, 0, NULL);
+        w->th = CreateThread(NULL, 256 << 10, worker_main, w, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);   // reserved, not committed: was 1 MB committed per worker
         if (!w->th) break;
         ++g_nw;
     }
@@ -150,6 +150,7 @@ static unsigned short* g_check_buf; static unsigned g_check_cap;
 static unsigned long g_checked, g_mismatch, g_skipped; static DWORD g_last_log;
 
 // Run the search on the workers; result in g_chunk[0..n). Returns the number of chunks, or 0 when not worth it.
+static int g_nt_on; static LARGE_INTEGER g_nt_mid; static double g_nt_qpf, g_nt_t[3], g_nt_n, g_nt_bytes, g_nt_max; static DWORD g_nt_log;   // PXPAR_NBRTIME (nb_hook_inner)
 static unsigned run_parallel(void* hash, void* parts, float r)
 {
     unsigned char* h = (unsigned char*)hash;
@@ -173,6 +174,7 @@ static unsigned run_parallel(void* hash, void* parts, float r)
     Job j; j.hash = hash; j.parts = parts; j.r = r; j.n = n; j.bounds = bounds; j.outs = g_chunk; j.next = 0; j.fn = NULL;
     { unsigned short cw; __asm { fnstcw cw } j.cw = cw; j.csr = _mm_getcsr(); }
     int helpers = threads - 1; ensure_pool(helpers); if (helpers > g_nw) helpers = g_nw;
+    if (g_nt_on) QueryPerformanceCounter(&g_nt_mid);                    // PXPAR_NBRTIME: end of the serial setup (chunk costs and bounds)
     g_job = &j;
     for (int i = 0; i < helpers; ++i) SetEvent(g_w[i].go);
     run_chunks(&j, 0);
@@ -375,6 +377,7 @@ static void bd_install(unsigned char* base, const char* dir)
     g_bd_check = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES || GetEnvironmentVariableA("PXPAR_BUILDCHECK", NULL, 0) > 0;
     g_bd_break = GetEnvironmentVariableA("PXPAR_BUILDBREAK", NULL, 0) > 0;
     g_bd_time = GetEnvironmentVariableA("PXPAR_BUILDTIME", NULL, 0) > 0;
+    g_nt_on = GetEnvironmentVariableA("PXPAR_NBRTIME", NULL, 0) > 0; { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_nt_qpf = (double)f.QuadPart / 1e6; }
     { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_bd_qpf = (double)f.QuadPart / 1e6; }
     snprintf(p, sizeof(p), "%spar_nobuild.txt", dir);
     g_bd_on = GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES && GetEnvironmentVariableA("PXPAR_NOBUILD", NULL, 0) == 0;
@@ -673,6 +676,8 @@ static void __fastcall dyn_hook(void* fl, void* edx, void* parts, void* lists, u
 }
 
 static void __fastcall nb_hook_inner(void* hash, void* edx, Out* out, void* parts, float r);
+// PXPAR_NBRTIME: per threaded search, the serial setup (bucket costs, chunk bounds), the parallel search and the serial merge into `out`, in us;
+// logged every 5 s with the output size (a measurement: the search itself is unchanged)
 static void __fastcall nb_hook(void* hash, void* edx, Out* out, void* parts, float r)
 {
     par_273_mode3_status();
@@ -693,8 +698,20 @@ static void __fastcall nb_hook_inner(void* hash, void* edx, Out* out, void* part
 {
     if (!g_ctl->enabled || (!g_on && !g_check) || InterlockedCompareExchange(&g_busy, 1, 0) != 0) { g_orig(hash, NULL, out, parts, r); return; }
     if (!g_check) {                                                     // normal mode: the threaded result is the result
+        LARGE_INTEGER t0, t2; if (g_nt_on) QueryPerformanceCounter(&t0);
         unsigned n = out->cap ? run_parallel(hash, parts, r) : 0;        // capacity 0: the original never grows it - leave that case to the original
+        if (n && g_nt_on) QueryPerformanceCounter(&t2);
         if (n) { merge(out, n); ++g_par; } else { g_orig(hash, NULL, out, parts, r); ++g_skipped; }
+        if (n && g_nt_on) {
+            LARGE_INTEGER t3; QueryPerformanceCounter(&t3);
+            double a = (g_nt_mid.QuadPart - t0.QuadPart) / g_nt_qpf, b = (t2.QuadPart - g_nt_mid.QuadPart) / g_nt_qpf, c = (t3.QuadPart - t2.QuadPart) / g_nt_qpf;
+            g_nt_t[0] += a; g_nt_t[1] += b; g_nt_t[2] += c; g_nt_n += 1; g_nt_bytes += out->count; if (a + b + c > g_nt_max) g_nt_max = a + b + c;
+            DWORD now2 = GetTickCount();
+            if (now2 - g_nt_log > 5000) { g_nt_log = now2;
+                logf_("par/nbr: time: %.0f calls, per call %.0f us = setup %.0f (serial) + search %.0f (%d threads) + merge %.0f (serial), longest %.0f us; output %.0f KB per call",
+                      g_nt_n, (g_nt_t[0] + g_nt_t[1] + g_nt_t[2]) / g_nt_n, g_nt_t[0] / g_nt_n, g_nt_t[1] / g_nt_n, g_ctl->threads, g_nt_t[2] / g_nt_n, g_nt_max, g_nt_bytes / g_nt_n / 1024);
+                g_nt_t[0] = g_nt_t[1] = g_nt_t[2] = g_nt_n = g_nt_bytes = g_nt_max = 0; }
+        }
         DWORD now = GetTickCount();
         if (now - g_last_log > 30000) { g_last_log = now; logf_("par/nbr: %lu calls threaded, %lu serial (small or no capacity)", g_par, g_skipped); }
         InterlockedExchange(&g_busy, 0);

@@ -25,8 +25,16 @@
 // above and without changing the simulation. Every visit of the triangle loop is classified by the particle's move (state +70 -> +7C at the end of the
 // loop) in radii, and whether any triangle call changed the state (a mesh contact); it counts the triangle tests the loop actually ran per class, so the
 // share of the remaining mesh-collision work spent on particles in contact that hardly move can be read off. Logged every 5 s, for the last 5 s and in total.
+//
+// Mirror's Edge's bundled 2.8.0.7 core (par_280_coll_install, from par.c) has the same routines from the same source (docs/MIRRORS_EDGE_AUDIT.md): the
+// per-shape routine 0x1B8830 (frame 0x158 + 4 registers, so its arguments sit at the same [esp+180h..] in its loops), the triangle loop 0x1B9970 (byte for
+// byte 2.7.3.50's, call displacement included) -> 0x1B9130, transform 0x1B74E0, merge 0x1B83F0, tests 0x1BA480 / 0x1BA030 / 0x1B9BC0 for lists A / B / C,
+// and the same element, particle-state and context offsets. It has three more shape lists, D / E / F (arguments +190h / +194h / +198h, tested before A / B / C
+// with A's, B's and C's tests); they get the same skip.
 #include <windows.h>
 #include <string.h>
+#include <stdlib.h>
+#include <malloc.h>
 #include <math.h>
 #include <emmintrin.h>
 #include <intrin.h>
@@ -74,13 +82,18 @@ static tri_fn g_tri; static sh3_fn g_xform, g_merge; static sh2_fn g_test, g_tes
 static volatile LONG g_bad_n;            // check mode: skipped elements that changed something (the first ones are logged in detail)
 static volatile LONG g_bound_bad;          // check mode: cached shape reaches that differed from fresh ones (elem_bounds, list_box)
 static int g_mode, g_shadow;               // mode 1 skip, 2 check, 3 statistics; g_shadow: the scratch-buffer experiment (with statistics)
+static int g_bin_on;                       // triangle box cache (tb_for below): on once the per-record call is hooked
+static volatile LONG g_bin_bad;            // check mode: triangles the loop tested that the box screen would have left out (must stay 0)
 
 typedef struct Stat {
     unsigned long long calls, tris, max_tris, n[TS_NB], effect[TS_NB], skipped, bad;
     unsigned long long sh, sh_n[SH_NB], sh_effect[SH_NB], sh_skipped, sh_bad, shadow, shadow_bad[2];
-    unsigned long long sl[3], sl_skipped[3], sl_bad[3];   // per shape list A, B, C (C = the list above)
-    unsigned long long pad[2];                             // 320 bytes: whole cache lines, so threads never share one
+    unsigned long long sl[6], sl_skipped[6], sl_bad[6];   // per shape list A, B, C (C = the list above); D, E, F in 2.8.0.7 only
+    unsigned long long bin_calls, bin_builds, bin_visits; // triangle box cache (below): particle calls that used it, lists stored, triangles visited
+    unsigned long long pad[6];                             // 448 bytes: whole cache lines, so threads never share one
 } Stat;
+static int g_nlists = 3;                                   // shape lists of the hooked core: 3 (2.7.3), 6 (2.8.0.7)
+static const char* const list_name = "ABCDEF";
 #define TS_SLOTS 64
 static __declspec(align(64)) Stat g_stat[TS_SLOTS]; static volatile LONG g_nslot; static __declspec(thread) int t_slot = -1;
 static volatile LONG g_log_lock; static DWORD g_last_log;
@@ -149,12 +162,24 @@ static void report(void)
     }
     s.max_tris = 0; for (int i = 0; i < n; ++i) if (g_stat[i].max_tris > s.max_tris) s.max_tris = g_stat[i].max_tris;
     double T = s.tris ? (double)s.tris : 1, H = s.sh ? (double)s.sh : 1;
-    logf_("par/shape: per list A / B / C: %llu / %llu / %llu tests, skipped %llu / %llu / %llu, of those changed something %llu / %llu / %llu",
-          s.sl[0], s.sl[1], s.sl[2], s.sl_skipped[0], s.sl_skipped[1], s.sl_skipped[2], s.sl_bad[0], s.sl_bad[1], s.sl_bad[2]);
-    if (g_mode == 1) { logf_("par/tri: %llu triangle tests, %.1f%% skipped; %llu shape tests, %.1f%% skipped", s.tris, 100.0 * s.skipped / T, s.sh, 100.0 * s.sh_skipped / H); return; }
+    if (g_nlists == 6)
+        logf_("par/shape: per list A / B / C / D / E / F: %llu / %llu / %llu / %llu / %llu / %llu tests, skipped %llu / %llu / %llu / %llu / %llu / %llu, of those changed "
+              "something %llu / %llu / %llu / %llu / %llu / %llu", s.sl[0], s.sl[1], s.sl[2], s.sl[3], s.sl[4], s.sl[5], s.sl_skipped[0], s.sl_skipped[1], s.sl_skipped[2],
+              s.sl_skipped[3], s.sl_skipped[4], s.sl_skipped[5], s.sl_bad[0], s.sl_bad[1], s.sl_bad[2], s.sl_bad[3], s.sl_bad[4], s.sl_bad[5]);
+    else
+        logf_("par/shape: per list A / B / C: %llu / %llu / %llu tests, skipped %llu / %llu / %llu, of those changed something %llu / %llu / %llu",
+              s.sl[0], s.sl[1], s.sl[2], s.sl_skipped[0], s.sl_skipped[1], s.sl_skipped[2], s.sl_bad[0], s.sl_bad[1], s.sl_bad[2]);
+    if (g_mode == 1) {
+        logf_("par/tri: %llu triangle tests, %.1f%% skipped; %llu shape tests, %.1f%% skipped", s.tris, 100.0 * s.skipped / T, s.sh, 100.0 * s.sh_skipped / H);
+        if (g_bin_on) logf_("par/tri: box cache: %llu of %llu particle calls (%.1f%%), %.1f calls per stored list, %.1f of %.1f triangles visited per screened call",
+                            s.bin_calls, s.calls, s.calls ? 100.0 * s.bin_calls / s.calls : 0, s.bin_builds ? (double)s.bin_calls / s.bin_builds : 0,
+                            s.bin_calls ? (double)s.bin_visits / s.bin_calls : 0, s.calls ? T / s.calls : 0);
+        return;
+    }
     if (g_mode == 2) {
         logf_("par/tri: check: %llu triangle tests, %.1f%% would be skipped, %llu of those changed the particle state; %llu shape tests, %.1f%% would be skipped, "
-              "%llu of those changed the state or the element; cached shape bounds or SSE triangle tests that differed: %ld", s.tris, 100.0 * s.skipped / T, s.bad, s.sh, 100.0 * s.sh_skipped / H, s.sh_bad, g_bound_bad);
+              "%llu of those changed the state or the element; cached shape bounds or SSE triangle tests that differed: %ld; tested triangles the box screen left out: %ld "
+              "(%llu particle calls checked against it)", s.tris, 100.0 * s.skipped / T, s.bad, s.sh, 100.0 * s.sh_skipped / H, s.sh_bad, g_bound_bad, g_bin_bad, s.bin_calls);
         return;
     }
     logf_("par/tri: %llu particle calls, %.1f triangles per call (max %llu); gap < 1.5r %.1f%% (%llu with an effect), 1.5-2r %.1f%% (%llu), 2-4r %.1f%% (%llu), > 4r %.1f%% (%llu)",
@@ -252,6 +277,94 @@ static __inline int tri_far(const float* t, __m128 plo, __m128 phi, float lim)
     return _mm_cvtss_f32(g) > lim;
 }
 
+// ---------------------------------------------------------------- triangle box cache
+// The core gathers one triangle list per (packet, shape) record (0x26A590 in 2.7.3.57, called by the per-packet function) and hands it to the per-shape
+// routine, which runs every particle of the record against it: in the full game's water (Chapter 9, 2026-12-17) about 800 triangles per particle, of
+// which tri_far skips 98%, so the visits were the cost. The per-packet function's call of the per-shape routine (its only caller) is redirected to
+// shape_rec, which advances a per-thread record number. Within one record the list does not change, so on the record's first particle call the boxes
+// of its triangles (the same float operations as tri_far) are stored once, in column order (x, y, z lows, then highs, four triangles to a vector).
+// Each particle call of the record then screens four triangles at a time against its reach and runs tri_far only on those that pass, in list order.
+//
+// Exact: tri_far keeps a triangle only when, on every axis, fl(tlo - phi) <= lim and fl(plo - thi) <= lim, so tlo <= phi + lim (1 + 2^-24) and
+// thi >= plo - lim (1 + 2^-24). The screen keeps every triangle with tlo <= phi + m and thi >= plo - m on all axes, m = lim * 1.001 plus a millionth of
+// the coordinate (for the rounding of the addition), so it keeps a superset, and tri_far still decides each one. A triangle whose box is not finite
+// is stored as the whole space (always screened in); a particle whose box is not finite takes the plain loop. When a test changes the particle's box
+// (a contact moves it), the screen is redone with the new box for the triangles after the current one. The first try binned the triangles into
+// slabs per axis (2026-12-17): exact and 19 times fewer visits, but a record has only about 4.7 particle calls in the game, and building the bins
+// cost more than the visits saved (Chapter 9: 62 -> 34-49 fps). Check mode (par_tricheck.txt) stores the boxes too and counts tested triangles the
+// screen would have left out: must be 0. par_notribox.txt / PXPAR_NOTRIBOX=1 turns the cache off.
+#define TB_MIN   16                        // fewer triangles than this: the plain loop (PXPAR_TRIBOX_MIN sets another, for tests)
+#define TB_MAXN  16384                     // more: the plain loop
+typedef struct TriBoxes {
+    unsigned rec;                          // record number the boxes were stored for (0: none)
+    const unsigned char* tri; unsigned n, n4;   // the list, its size, rounded up to 4 (the padding boxes are empty: never screened in)
+    float* b;                              // [6][cap]: low x, y, z, high x, y, z
+    unsigned cap;
+} TriBoxes;
+static __declspec(thread) TriBoxes t_tb;
+static unsigned g_tb_min = TB_MIN;
+static __declspec(thread) unsigned t_rec = 1;   // advanced by shape_rec once per record
+
+static __inline int box_finite(const float* lo, const float* hi)
+{
+    for (int k = 0; k < 3; ++k) if (!(lo[k] > -1e30f && lo[k] < 1e30f && hi[k] > -1e30f && hi[k] < 1e30f)) return 0;
+    return 1;
+}
+static void tb_fill(TriBoxes* b)
+{
+    const __m128 ninf = _mm_set1_ps(-INFINITY), pinf = _mm_set1_ps(INFINITY), zero = _mm_setzero_ps();
+    float* c = b->b; unsigned cap = b->cap;
+    for (unsigned i = 0; i < b->n4; i += 4) {
+        __m128 lo[4], hi[4];
+        for (int j = 0; j < 4; ++j) {
+            if (i + j >= b->n) { lo[j] = pinf; hi[j] = ninf; continue; }           // padding: an empty box
+            const float* t = (const float*)(b->tri + 36 * (i + j));
+            __m128 a = _mm_loadu_ps(t), bb = _mm_loadu_ps(t + 3), cc = _mm_loadu_ps(t + 5);   // the same operations as tri_far
+            cc = _mm_shuffle_ps(cc, cc, _MM_SHUFFLE(3, 3, 2, 1));
+            __m128 v1 = _mm_add_ps(a, bb), v2 = _mm_add_ps(a, cc);
+            __m128 l = _mm_min_ps(_mm_min_ps(a, v1), v2), h = _mm_max_ps(_mm_max_ps(a, v1), v2);
+            int fin = (_mm_movemask_ps(_mm_and_ps(_mm_cmpeq_ps(_mm_sub_ps(l, l), zero), _mm_cmpeq_ps(_mm_sub_ps(h, h), zero))) & 7) == 7;
+            lo[j] = fin ? l : ninf; hi[j] = fin ? h : pinf;                        // not finite: the whole space
+        }
+        _MM_TRANSPOSE4_PS(lo[0], lo[1], lo[2], lo[3]); _MM_TRANSPOSE4_PS(hi[0], hi[1], hi[2], hi[3]);
+        _mm_store_ps(c + i, lo[0]); _mm_store_ps(c + cap + i, lo[1]); _mm_store_ps(c + 2 * cap + i, lo[2]);
+        _mm_store_ps(c + 3 * cap + i, hi[0]); _mm_store_ps(c + 4 * cap + i, hi[1]); _mm_store_ps(c + 5 * cap + i, hi[2]);
+    }
+}
+// the boxes of this record's list, stored on its first particle call; NULL = the plain loop
+static TriBoxes* tb_for(const TriList* list, int skip_ok, Stat* st)
+{
+    TriBoxes* b = &t_tb; unsigned n = list->count;
+    if (!g_bin_on || !skip_ok || n < g_tb_min || n > TB_MAXN) return NULL;
+    if (b->rec == t_rec && b->tri == list->tri && b->n == n) return b;
+    unsigned n4 = (n + 3) & ~3u;
+    if (n4 > b->cap) {
+        if (b->b) _aligned_free(b->b);
+        unsigned cap = n4 < 1024 ? 1024 : n4;
+        b->b = (float*)_aligned_malloc((size_t)cap * 6 * sizeof(float), 64); b->cap = b->b ? cap : 0; b->rec = 0;
+        if (!b->b) return NULL;
+    }
+    b->rec = t_rec; b->tri = list->tri; b->n = n; b->n4 = n4;
+    tb_fill(b); st->bin_builds++;
+    return b;
+}
+typedef struct Screen { __m128 lx, ly, lz, hx, hy, hz; } Screen;   // the reach, widened: low and high per axis, broadcast
+static __inline void screen_for(Screen* q, const float* lo, const float* hi, float lim)
+{
+    float l[3], h[3];
+    for (int k = 0; k < 3; ++k) { float m = lim * 1.001f + 1e-6f * (fabsf(lo[k]) > fabsf(hi[k]) ? fabsf(lo[k]) : fabsf(hi[k])); l[k] = lo[k] - m; h[k] = hi[k] + m; }
+    q->lx = _mm_set1_ps(l[0]); q->ly = _mm_set1_ps(l[1]); q->lz = _mm_set1_ps(l[2]); q->hx = _mm_set1_ps(h[0]); q->hy = _mm_set1_ps(h[1]); q->hz = _mm_set1_ps(h[2]);
+}
+static __forceinline unsigned screen4(const TriBoxes* b, const Screen* q, unsigned i)   // bit j: triangle i + j is screened in
+{
+    const float* c = b->b + i; unsigned cap = b->cap;
+    __m128 m = _mm_and_ps(_mm_cmple_ps(_mm_load_ps(c), q->hx), _mm_cmpge_ps(_mm_load_ps(c + 3 * cap), q->lx));
+    m = _mm_and_ps(m, _mm_and_ps(_mm_cmple_ps(_mm_load_ps(c + cap), q->hy), _mm_cmpge_ps(_mm_load_ps(c + 4 * cap), q->ly)));
+    m = _mm_and_ps(m, _mm_and_ps(_mm_cmple_ps(_mm_load_ps(c + 2 * cap), q->hz), _mm_cmpge_ps(_mm_load_ps(c + 5 * cap), q->lz)));
+    return (unsigned)_mm_movemask_ps(m);
+}
+static __inline int same_box(const float* a, const float* b) { return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4] && a[5] == b[5]; }
+
 // ---------------------------------------------------------------- triangles
 static void __fastcall tri_loop(void* ctx, void* edx, unsigned char* state, TriList* list)
 {
@@ -260,7 +373,40 @@ static void __fastcall tri_loop(void* ctx, void* edx, unsigned char* state, TriL
     move_box(state, lo, hi);
     st->calls++; st->tris += list->count; if (list->count > st->max_tris) st->max_tris = list->count;
     unsigned char entry[TS_STATE]; if (g_still) memcpy(entry, state, TS_STATE);
-    if (g_mode == 1) {                                                  // normal: skip the tests that cannot reach
+    TriBoxes* b = g_mode <= 2 && box_finite(lo, hi) ? tb_for(list, skip_ok, st) : NULL;
+    if (g_mode == 1 && b) {                                             // screened: tri_far only on the triangles that pass, in list order
+        unsigned long long tested = 0, visits = 0; unsigned n = list->count;
+        __m128 plo = _mm_setr_ps(lo[0], lo[1], lo[2], 0), phi = _mm_setr_ps(hi[0], hi[1], hi[2], 0);
+        Screen q; screen_for(&q, lo, hi, lim); float qb[6] = { lo[0], lo[1], lo[2], hi[0], hi[1], hi[2] };
+        for (unsigned i4 = 0; i4 < b->n4; i4 += 4) {
+            unsigned mk = screen4(b, &q, i4);
+            while (mk) {
+                unsigned long j; _BitScanForward(&j, mk); mk &= mk - 1;
+                unsigned i = i4 + j;
+                const float* t = (const float*)(list->tri + 36 * i);
+                ++visits;
+                if (tri_far(t, plo, phi, lim)) continue;
+                g_tri(ctx, NULL, state, t); ++tested;
+                move_box(state, lo, hi);
+                float nb[6] = { lo[0], lo[1], lo[2], hi[0], hi[1], hi[2] };
+                if (same_box(nb, qb)) continue;
+                plo = _mm_setr_ps(lo[0], lo[1], lo[2], 0); phi = _mm_setr_ps(hi[0], hi[1], hi[2], 0);
+                if (!box_finite(lo, hi)) {                              // finish with the plain loop
+                    for (unsigned u = i + 1; u < n; ++u) {
+                        const float* v = (const float*)(list->tri + 36 * u); ++visits;
+                        if (tri_far(v, plo, phi, lim)) continue;
+                        g_tri(ctx, NULL, state, v); ++tested;
+                        move_box(state, lo, hi); plo = _mm_setr_ps(lo[0], lo[1], lo[2], 0); phi = _mm_setr_ps(hi[0], hi[1], hi[2], 0);
+                    }
+                    i4 = b->n4; break;
+                }
+                screen_for(&q, lo, hi, lim); memcpy(qb, nb, sizeof(qb));   // the particle moved: screen the rest of this group again
+                mk = screen4(b, &q, i4) & (j == 31 ? 0 : ~0u << (j + 1));
+            }
+        }
+        st->skipped += n - tested; st->bin_calls++; st->bin_visits += visits;
+        if (g_still) still_count(state, entry, r, n, tested);
+    } else if (g_mode == 1) {                                           // normal: skip the tests that cannot reach
         unsigned long long skipped = 0;
         __m128 plo = _mm_setr_ps(lo[0], lo[1], lo[2], 0), phi = _mm_setr_ps(hi[0], hi[1], hi[2], 0);
         for (unsigned i = 0; i < list->count; ++i) {
@@ -273,11 +419,16 @@ static void __fastcall tri_loop(void* ctx, void* edx, unsigned char* state, TriL
         if (g_still) still_count(state, entry, r, list->count, list->count - skipped);
     } else {                                                            // check / statistics: every test runs
         unsigned char before[TS_STATE];
+        Screen q; if (b) { screen_for(&q, lo, hi, lim); st->bin_calls++; }
         for (unsigned i = 0; i < list->count; ++i) {
             const float* t = (const float*)(list->tri + 36 * i);
             float gap = tri_gap(t, lo, hi);
             int would_skip = skip_ok && gap > lim;
             if (skip_ok && would_skip != tri_far(t, _mm_setr_ps(lo[0], lo[1], lo[2], 0), _mm_setr_ps(hi[0], hi[1], hi[2], 0), lim)) _InterlockedIncrement(&g_bound_bad);
+            if (b && !would_skip) {                                     // the screen must pass every triangle that is tested
+                if (!box_finite(lo, hi)) b = NULL;
+                else { screen_for(&q, lo, hi, lim); if (!(screen4(b, &q, i & ~3u) & (1u << (i & 3)))) _InterlockedIncrement(&g_bin_bad); }
+            }
             int cls = r > 0 ? (gap < 1.5f * r ? 0 : gap < 2 * r ? 1 : gap < 4 * r ? 2 : 3) : 0;
             memcpy(before, state, TS_STATE);
             g_tri(ctx, NULL, state, t);
@@ -291,6 +442,15 @@ static void __fastcall tri_loop(void* ctx, void* edx, unsigned char* state, TriL
     maybe_report();
 }
 
+// The per-packet function's call of the per-shape routine (thiscall, 12 stack arguments, ret 30h): one call per record.
+typedef void (__fastcall *rec_fn)(void* ctx, void* edx, void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6, void* a7, void* a8, void* a9, void* a10, void* a11);
+static rec_fn g_rec;
+static void __fastcall shape_rec(void* ctx, void* edx, void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6, void* a7, void* a8, void* a9, void* a10, void* a11)
+{
+    ++t_rec; if (!t_rec) t_rec = 1;
+    g_rec(ctx, NULL, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+}
+
 // ---------------------------------------------------------------- shapes: transform, test, merge of one element
 static __declspec(thread) int t_watch, t_cls, t_list; static __declspec(thread) float t_gapr;
 static __declspec(thread) unsigned char t_before[TS_STATE], t_elem[SH_ELEM], t_state0[SH_STATE];
@@ -300,7 +460,8 @@ static void shadow(Stat* st, void* ctx, const unsigned char* state_after, const 
     for (int v = 0; v < 2; ++v) {
         memcpy(sv, t_state0, SH_STATE); memset(buf, v ? 0x00 : 0xFF, SH_BUF);                  // 0xFF..: NaN in every float field; then zeros
         g_xform(ctx, NULL, buf, sv, (void*)elem);
-        if (t_list == 0) g_testA(ctx, NULL, buf, (void*)elem); else (t_list == 1 ? g_testB : g_test)(ctx, NULL, buf, (void*)(elem + 0xA8));
+        int type = t_list % 3;                                                                  // D / E / F test as A / B / C
+        if (type == 0) g_testA(ctx, NULL, buf, (void*)elem); else (type == 1 ? g_testB : g_test)(ctx, NULL, buf, (void*)(elem + 0xA8));
         g_merge(ctx, NULL, sv, buf, (void*)elem);
         if (memcmp(sv, state_after, TS_STATE)) st->shadow_bad[v]++;
     }
@@ -382,6 +543,9 @@ static void __fastcall name(void* ctx, void* edx, void* buf, unsigned char* stat
 SH_XFORM_FN(sh_xformA, 0, 0x184)
 SH_XFORM_FN(sh_xformB, 1, 0x188)
 SH_XFORM_FN(sh_xformC, 2, 0x18C)
+SH_XFORM_FN(sh_xformD, 3, 0x190)                                           // 2.8.0.7's second set
+SH_XFORM_FN(sh_xformE, 4, 0x194)
+SH_XFORM_FN(sh_xformF, 5, 0x198)
 static void __fastcall sh_test(void* ctx, void* edx, void* buf, void* params) { if (!t_f.skip) g_test(ctx, NULL, buf, params); }
 static void __fastcall sh_testA(void* ctx, void* edx, void* buf, void* params) { if (!t_f.skip) g_testA(ctx, NULL, buf, params); }
 static void __fastcall sh_testB(void* ctx, void* edx, void* buf, void* params) { if (!t_f.skip) g_testB(ctx, NULL, buf, params); }
@@ -398,7 +562,7 @@ static void __fastcall sh_merge(void* ctx, void* edx, unsigned char* state, void
                 char h[900]; int q = 0; const unsigned* A = (const unsigned*)t_before; const unsigned* B = (const unsigned*)state; const float* e = (const float*)elem; float sw2 = 0;
                 for (int i = 0; i < TS_STATE / 4 && q < 700; ++i) if (A[i] != B[i]) q += _snprintf(h + q, sizeof(h) - q, " +%X %08X->%08X", i * 4, A[i], B[i]);
                 for (int k = 0; k < 3; ++k) { float d = e[0x5C/4 + k] - e[0x2C/4 + k]; sw2 += d * d; }
-                logf_("par/shape: check: list %c element at gap %.2fr changed %s; element type %08X, moved %.3f this step; state words:%s", 'A' + t_list, t_gapr,
+                logf_("par/shape: check: list %c element at gap %.2fr changed %s; element type %08X, moved %.3f this step; state words:%s", list_name[t_list], t_gapr,
                       elem_changed ? "the element" : "the particle", *(const unsigned*)elem, sqrtf(sw2), q ? h : " none");
             } }
         if (g_shadow) shadow(st, ctx, state, elem);
@@ -413,25 +577,32 @@ static void retarget(unsigned char* base, unsigned site, void* to)
     unsigned char* s = base + site; DWORD old;
     VirtualProtect(s, 5, PAGE_EXECUTE_READWRITE, &old); *(int*)(s + 1) = (int)((unsigned char*)to - (s + 5)); VirtualProtect(s, 5, old, &old);
 }
+static int file_or_env(const char* dir, const char* file, const char* env)
+{
+    char p[MAX_PATH * 2]; wsprintfA(p, "%s%s", dir, file);
+    return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES || (env && GetEnvironmentVariableA(env, NULL, 0) > 0);
+}
+// The mode switches (shared by both cores): sets g_mode / g_shadow / g_still; returns 0 when every test is to run (nothing hooked), and in *no_shapes
+// whether the shape skip is off (triangles only).
+static int coll_modes(const char* dir, int* no_shapes)
+{
+    if (file_or_env(dir, "par_shapeshadow.txt", NULL)) { g_mode = 3; g_shadow = 1; }   // experiment: reruns every shape test (perturbs contacts)
+    if (!g_mode && file_or_env(dir, "par_tristat.txt", "PXPAR_TRISTAT")) g_mode = 3;
+    if (!g_mode && file_or_env(dir, "par_tricheck.txt", "PXPAR_TRICHECK")) g_mode = 2;
+    if (!g_mode && !file_or_env(dir, "par_notriskip.txt", "PXPAR_NOTRISKIP")) g_mode = 1;
+    g_still = file_or_env(dir, "par_stillstat.txt", "PXPAR_STILLSTAT");
+    if (!g_mode) { logf_("par/tri: par_notriskip.txt present - every collision test runs%s", g_still ? " (par_stillstat.txt needs the hook: no statistics)" : ""); return 0; }
+    *no_shapes = g_mode == 1 && file_or_env(dir, "par_noshapeskip.txt", "PXPAR_NOSHAPESKIP");
+    return 1;
+}
+// The triangle loop of 2.7.3.50 / .28 and 2.8.0.7 (the call displacement to the triangle routine is relative, so the bytes do not depend on the load address)
+static const unsigned char loop_sig[] = { 0x55, 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x14, 0x33, 0xF6, 0x39, 0x77, 0x04, 0x8B, 0xE9, 0x76, 0x20, 0x53, 0x33, 0xDB,
+    0x8B, 0x07, 0x8B, 0x4C, 0x24, 0x14, 0x03, 0xC3, 0x50, 0x51, 0x8B, 0xCD, 0xE8, 0x9C, 0xF7, 0xFF, 0xFF, 0x83, 0xC6, 0x01, 0x83, 0xC3, 0x24, 0x3B, 0x77,
+    0x04, 0x72, 0xE4, 0x5B, 0x5F, 0x5E, 0x5D, 0xC2, 0x08, 0x00 };
 void par_273_coll_install(unsigned char* base, const char* dir)
 {
-    char p[MAX_PATH * 2];
-    wsprintfA(p, "%spar_shapeshadow.txt", dir);
-    if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) { g_mode = 3; g_shadow = 1; }   // experiment: reruns every shape test (perturbs contacts)
-    wsprintfA(p, "%spar_tristat.txt", dir);
-    if (!g_mode && (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES || GetEnvironmentVariableA("PXPAR_TRISTAT", NULL, 0) > 0)) g_mode = 3;
-    wsprintfA(p, "%spar_tricheck.txt", dir);
-    if (!g_mode && (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES || GetEnvironmentVariableA("PXPAR_TRICHECK", NULL, 0) > 0)) g_mode = 2;
-    wsprintfA(p, "%spar_notriskip.txt", dir);
-    if (!g_mode && GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES && GetEnvironmentVariableA("PXPAR_NOTRISKIP", NULL, 0) == 0) g_mode = 1;
-    wsprintfA(p, "%spar_stillstat.txt", dir);
-    g_still = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES || GetEnvironmentVariableA("PXPAR_STILLSTAT", NULL, 0) > 0;
-    if (!g_mode) { logf_("par/tri: par_notriskip.txt present - every collision test runs%s", g_still ? " (par_stillstat.txt needs the hook: no statistics)" : ""); return; }
-    wsprintfA(p, "%spar_noshapeskip.txt", dir);
-    int no_shapes = g_mode == 1 && (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES || GetEnvironmentVariableA("PXPAR_NOSHAPESKIP", NULL, 0) > 0);   // triangles only
-    static const unsigned char loop_sig[] = { 0x55, 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x14, 0x33, 0xF6, 0x39, 0x77, 0x04, 0x8B, 0xE9, 0x76, 0x20, 0x53, 0x33, 0xDB,
-        0x8B, 0x07, 0x8B, 0x4C, 0x24, 0x14, 0x03, 0xC3, 0x50, 0x51, 0x8B, 0xCD, 0xE8, 0x9C, 0xF7, 0xFF, 0xFF, 0x83, 0xC6, 0x01, 0x83, 0xC3, 0x24, 0x3B, 0x77,
-        0x04, 0x72, 0xE4, 0x5B, 0x5F, 0x5E, 0x5D, 0xC2, 0x08, 0x00 };
+    int no_shapes = 0;
+    if (!coll_modes(dir, &no_shapes)) return;
     // 2.7.3.57: the same loop with a frame pointer (0x20D2C0; the call displacement to 0x20CB90 is relative, so the bytes do not depend on the load address)
     static const unsigned char loop_sig57[] = {
     0x55, 0x8B, 0xEC, 0x51, 0x56, 0x57, 0x8B, 0x7D, 0x0C, 0x33, 0xF6, 0x89, 0x4D, 0xFC, 0x39, 0x77, 0x04, 0x76, 0x1E, 0x53, 0x33, 0xDB, 0x8B, 0x07, 0x8B,
@@ -451,6 +622,22 @@ void par_273_coll_install(unsigned char* base, const char* dir)
                        && base[R273(0x28E9E4)] == 0x81 && *(unsigned*)(base + R273(0x28E9E8)) == SH_ELEM)
              && call_to(base, SH_XFORM_SITE, SH_XFORM) && call_to(base, SH_TEST_SITE, SH_TEST) && call_to(base, SH_MERGE_SITE, SH_MERGE);
     if (tri_ok) retarget(base, TS_SITE, (void*)tri_loop);
+    // triangle box cache: the per-packet function's one call of the per-shape routine (2.7.3.50 0x2864F0 -> 0x28E5A0, .28 0x292AF0 -> 0x29D000,
+    // .57 0x20B040 -> 0x20C540; each routine's only caller; ret 30h), found in the first 0xD0 bytes and required to be the only such call there
+    int bins = 0; const char* bins_why = "off (par_notribox.txt)";
+    // Not on 2.7.3.28 (the Tech Demo's core): its lists are short (25-34 triangles per unit, about 2 particle calls per list), and the cache cost the
+    // demo 13-25% more collision work (docs/CRYOSTASIS_AUDIT.md, Triangle box cache).
+    if (par_273_build() == PAR_273_28) bins_why = "off on 2.7.3.28 (the demo's short lists)";
+    else if (tri_ok && g_mode <= 2 && !file_or_env(dir, "par_notribox.txt", "PXPAR_NOTRIBOX")) {
+        unsigned pkt = b57 ? 0x20B040 : R273(0x2864F0), rec = b57 ? 0x20C540 : R273(0x28E5A0), site = 0, found = 0;
+        if (pkt && rec) for (unsigned i = pkt; i < pkt + 0xD0; ++i) if (call_to(base, i, rec)) { site = i; ++found; }
+        { char e[16]; if (GetEnvironmentVariableA("PXPAR_TRIBOX_MIN", e, sizeof(e)) > 0 && atoi(e) > 0) g_tb_min = (unsigned)atoi(e); }
+        // its entry: push ebp in .57 (frame pointers); .50 and .28 have none and open with mov ax,[esp+10h] / add dword ptr [counter],1
+        static const unsigned char rec_entry[] = { 0x66, 0x8B, 0x44, 0x24, 0x10, 0x83, 0x05 };
+        int entry_ok = b57 ? base[rec] == 0x55 : !memcmp(base + rec, rec_entry, sizeof(rec_entry));
+        if (found == 1 && entry_ok) { g_rec = (rec_fn)(base + rec); retarget(base, site, (void*)shape_rec); g_bin_on = bins = 1; bins_why = "on"; }
+        else bins_why = "per-record call not found - off";
+    }
     if (no_shapes) sh_ok = 0;
     if (sh_ok) { retarget(base, SH_XFORM_SITE, (void*)sh_xformC); retarget(base, SH_TEST_SITE, (void*)sh_test); retarget(base, SH_MERGE_SITE, (void*)sh_merge); }
     // lists A and B: the three calls each, and the element stride `add [esp+10h],0C0h` right after the merge call's `mov ecx,[esp+18xh]`
@@ -471,6 +658,63 @@ void par_273_coll_install(unsigned char* base, const char* dir)
     logf_("par/tri: %s; triangles %s, shapes %s", g_mode == 1 ? "collision tests that cannot reach are skipped" : g_mode == 2 ? "CHECK mode: every test runs, "
           "the ones that would be skipped are checked for any effect" : g_shadow ? "statistics and the scratch-buffer experiment" : "statistics (par_tristat.txt)",
           tri_ok ? "on" : "signature mismatch - unchanged", sh_ok ? "on" : no_shapes ? "off (par_noshapeskip.txt)" : "signature mismatch - unchanged");
-    logf_("par/tri: shape lists A / B (the two before it): %s / %s; whole-list skip %s", sa_ok ? "on" : "off", sb_ok ? "on" : "off", g_listlevel ? "on" : "off");
+    logf_("par/tri: shape lists A / B (the two before it): %s / %s; whole-list skip %s; triangle box cache %s", sa_ok ? "on" : "off", sb_ok ? "on" : "off",
+          g_listlevel ? "on" : "off", bins ? "on" : bins_why);
+    if (bins && g_tb_min != TB_MIN) logf_("par/tri: triangle box cache from %u triangles (PXPAR_TRIBOX_MIN)", g_tb_min);
+    if (g_still) logf_("par/still: stillness statistics on (par_stillstat.txt)%s", tri_ok ? "" : " - but the triangle loop is not hooked, so nothing is counted");
+}
+// ---------------------------------------------------------------- Mirror's Edge: the bundled 2.8.0.7 core (2,976,848 bytes, CRC32 BC1603A1; par.c identifies it)
+// Its six shape loops in the per-shape routine 0x1B8830, in code order: D, E, F (arguments +190h / +194h / +198h), then a call 0x1B7E50 on the particle state,
+// then A, B, C (+184h / +188h / +18Ch), then the triangle loop. Per list: where the loop loads the list (`mov reg,[esp+off]` at the loop head), the three
+// calls, and the element stride `add [esp+10h],0C0h` after the merge call's `mov ecx,[esp+off]`.
+typedef struct MeList { unsigned head, off, xform_site, test_site, test, merge_site; void* xf; void* tw; } MeList;
+#define ME_TS_SITE 0x1B8E13
+#define ME_TS_LOOP 0x1B9970
+#define ME_TS_TRI  0x1B9130
+#define ME_XFORM   0x1B74E0
+#define ME_MERGE   0x1B83F0
+#define ME_TEST_A  0x1BA480                // on the element itself
+#define ME_TEST_B  0x1BA030                // on element +A8
+#define ME_TEST_C  0x1B9BC0                // on element +A8
+void par_280_coll_install(unsigned char* base, const char* dir)
+{
+    int no_shapes = 0;
+    if (!coll_modes(dir, &no_shapes)) return;
+    g_nlists = 6;
+    g_listlevel = !file_or_env(dir, "par_nolistskip.txt", "PXPAR_NOLISTSKIP");
+    g_tri = (tri_fn)(base + ME_TS_TRI); g_xform = (sh3_fn)(base + ME_XFORM); g_merge = (sh3_fn)(base + ME_MERGE);
+    g_testA = (sh2_fn)(base + ME_TEST_A); g_testB = (sh2_fn)(base + ME_TEST_B); g_test = (sh2_fn)(base + ME_TEST_C);
+    // The triangle call: redirected here, or, when the Mode 3 shard-sleep prototype (me_shard_sleep.h, PXPAR_ME_SHARD_SLEEP) has redirected it already, its
+    // pointer to the native loop is pointed at tri_loop instead.
+    int tri_ok = !memcmp(base + ME_TS_LOOP, loop_sig, sizeof(loop_sig)) && call_to(base, ME_TS_LOOP + 0x1F, ME_TS_TRI), tri_behind = 0;
+    if (tri_ok && !call_to(base, ME_TS_SITE, ME_TS_LOOP)) { extern int par_280_me_triangles_via(void* loop); tri_ok = tri_behind = par_280_me_triangles_via((void*)tri_loop); }
+    MeList L[6] = {
+        { 0x1B8CB0, 0x184, 0x1B8CCD, 0x1B8CDD, ME_TEST_A, 0x1B8CF2, (void*)sh_xformA, (void*)sh_testA },
+        { 0x1B8D20, 0x188, 0x1B8D3D, 0x1B8D53, ME_TEST_B, 0x1B8D68, (void*)sh_xformB, (void*)sh_testB },
+        { 0x1B8DA0, 0x18C, 0x1B8DBD, 0x1B8DD3, ME_TEST_C, 0x1B8DE8, (void*)sh_xformC, (void*)sh_test },
+        { 0x1B8B33, 0x190, 0x1B8B50, 0x1B8B60, ME_TEST_A, 0x1B8B75, (void*)sh_xformD, (void*)sh_testA },
+        { 0x1B8BA3, 0x194, 0x1B8BC0, 0x1B8BD6, ME_TEST_B, 0x1B8BEB, (void*)sh_xformE, (void*)sh_testB },
+        { 0x1B8C20, 0x198, 0x1B8C3D, 0x1B8C53, ME_TEST_C, 0x1B8C68, (void*)sh_xformF, (void*)sh_test },
+    };
+    int ok[6], n_ok = 0;
+    for (int i = 0; i < 6; ++i) {
+        const MeList* l = &L[i]; const unsigned char* m = base + l->merge_site;
+        ok[i] = !no_shapes && base[l->head] == 0x8B && base[l->head + 2] == 0x24 && *(const unsigned*)(base + l->head + 3) == l->off
+             && call_to(base, l->xform_site, ME_XFORM) && call_to(base, l->test_site, l->test) && call_to(base, l->merge_site, ME_MERGE)
+             && (l->test == ME_TEST_A ? base[l->xform_site + 5] == 0x56                                                     // push esi: the element itself
+                                      : base[l->xform_site + 5] == 0x8D && base[l->xform_site + 6] == 0x86 && *(const unsigned*)(base + l->xform_site + 7) == 0xA8)
+             && m[5] == 0x8B && m[7] == 0x24 && *(const unsigned*)(m + 8) == l->off                                          // mov ecx,[esp+off]
+             && m[12] == 0x81 && m[13] == 0x44 && m[14] == 0x24 && m[15] == 0x10 && *(const unsigned*)(m + 16) == SH_ELEM;    // add [esp+10h],0C0h
+    }
+    for (int i = 0; i < 6; ++i) n_ok += ok[i];
+    if (n_ok != 6) n_ok = 0;                                                  // all six or none: they are one routine
+    if (tri_ok && !tri_behind) retarget(base, ME_TS_SITE, (void*)tri_loop);
+    if (n_ok) for (int i = 0; i < 6; ++i) { retarget(base, L[i].xform_site, L[i].xf); retarget(base, L[i].test_site, L[i].tw); retarget(base, L[i].merge_site, (void*)sh_merge); }
+    FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+    logf_("par/tri: 2.8.0.7: %s; triangles %s, shapes (six lists) %s; whole-list skip %s", g_mode == 1 ? "collision tests that cannot reach are skipped"
+          : g_mode == 2 ? "CHECK mode: every test runs, the ones that would be skipped are checked for any effect" : g_shadow ? "statistics and the scratch-buffer experiment"
+          : "statistics (par_tristat.txt)", tri_behind ? "on (behind the shard sleep)" : tri_ok ? "on" : "signature mismatch - unchanged",
+          n_ok ? "on" : no_shapes ? "off (par_noshapeskip.txt)" : "signature mismatch - unchanged", g_listlevel ? "on" : "off");
+    if (!n_ok && !no_shapes) logf_("par/tri: 2.8.0.7 shape lists matched: A %d B %d C %d D %d E %d F %d", ok[0], ok[1], ok[2], ok[3], ok[4], ok[5]);
     if (g_still) logf_("par/still: stillness statistics on (par_stillstat.txt)%s", tri_ok ? "" : " - but the triangle loop is not hooked, so nothing is counted");
 }

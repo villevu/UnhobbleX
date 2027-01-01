@@ -26,6 +26,13 @@ class PrivacyContracts(unittest.TestCase):
     def test_email_review(self):
         self.assertFalse(self.scan(('developer'+'@'+'users.noreply.github.com').encode()))
         self.assertTrue(any(f['kind']=='email-review' for f in self.scan(('developer'+'@'+'example.invalid').encode())))
+    def test_binary_email_requires_real_code_units(self):
+        address='dev'+'@'+'example.invalid'
+        for encoding in ('utf-16le','utf-16be'):
+            for prefix in (b'',b'\xff'):
+                self.assertTrue(any(f['kind']=='email-review' for f in self.scan(prefix+address.encode(encoding))))
+        fake=address.encode('utf-16le').replace(b'\0',b'\x91')
+        self.assertFalse(self.scan(bytes(64)+fake))
     def test_private_key(self):
         data=('-----BEGIN '+'OPENSSH PRIVATE KEY-----').encode()
         self.assertTrue(any(f['kind']=='private-key' for f in self.scan(data)))

@@ -94,8 +94,14 @@ class Audit:
             for kind,pattern in [*RULES.items(),*LOCAL_RULES.items()]:
                 hits=list(re.finditer(pattern,body))
                 if hits:self.add(kind,path,encoding=encoding,count=len(hits),line=body.count(b'\n',0,hits[0].start())+1)
-            emails=[m for m in EMAIL.finditer(body) if not m[0].lower().endswith(b'@users.noreply.github.com')]
-            if emails:self.add('email-review',path,encoding=encoding,count=len(emails),line=body.count(b'\n',0,emails[0].start())+1)
+        # Taking every other byte can turn machine code into an email address.
+        # Decode complete code units, including short strings and odd offsets.
+        if not container:
+            for encoding,offset in [('bytes',0),('utf-16le',0),('utf-16be',0),('utf-16le',1),('utf-16be',1)]:
+                if encoding!='bytes' and (b'@\0' if encoding=='utf-16le' else b'\0@') not in data:continue
+                body=data if encoding=='bytes' else data[offset:].decode(encoding,'replace').encode('ascii','replace')
+                emails=[m for m in EMAIL.finditer(body) if not m[0].lower().endswith(b'@users.noreply.github.com')]
+                if emails:self.add('email-review',path,encoding=encoding,count=len(emails),line=body.count(b'\n',0,emails[0].start())+1)
         if depth>=3:
             if data.startswith((b'PK\x03\x04',b'\x1f\x8b')):self.add('archive-depth-limit',path)
             return

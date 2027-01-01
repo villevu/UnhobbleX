@@ -166,25 +166,75 @@ static LRESULT CALLBACK bg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 static void* patch_import(const char* fn, void* to)
 {
     unsigned char* base = (unsigned char*)GetModuleHandleA(NULL);
-    IMAGE_NT_HEADERS32* nt = (IMAGE_NT_HEADERS32*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    // The image's own width (IMAGE_NT_HEADERS and IMAGE_THUNK_DATA are the 32-bit forms in the loader, the 64-bit ones in loader64's helper).
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
     IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (!dir.VirtualAddress) return NULL;
     for (IMAGE_IMPORT_DESCRIPTOR* d = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); d->Name; ++d) {
         if (_stricmp((const char*)(base + d->Name), "user32.dll")) continue;
-        IMAGE_THUNK_DATA32* names = (IMAGE_THUNK_DATA32*)(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
-        IMAGE_THUNK_DATA32* addrs = (IMAGE_THUNK_DATA32*)(base + d->FirstThunk);
+        IMAGE_THUNK_DATA* names = (IMAGE_THUNK_DATA*)(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
+        IMAGE_THUNK_DATA* addrs = (IMAGE_THUNK_DATA*)(base + d->FirstThunk);
         for (; names->u1.AddressOfData; ++names, ++addrs) {
-            if (names->u1.Ordinal & IMAGE_ORDINAL_FLAG32) continue;
+            if (names->u1.Ordinal & IMAGE_ORDINAL_FLAG) continue;
             IMAGE_IMPORT_BY_NAME* ibn = (IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData);
             if (strcmp((const char*)ibn->Name, fn)) continue;
             void* orig = (void*)(size_t)addrs->u1.Function; DWORD old;
-            if (!VirtualProtect(&addrs->u1.Function, 4, PAGE_READWRITE, &old)) return NULL;
-            addrs->u1.Function = (DWORD)(size_t)to;
-            VirtualProtect(&addrs->u1.Function, 4, old, &old);
+            if (!VirtualProtect(&addrs->u1.Function, sizeof(addrs->u1.Function), PAGE_READWRITE, &old)) return NULL;
+            addrs->u1.Function = (ULONG_PTR)to;
+            VirtualProtect(&addrs->u1.Function, sizeof(addrs->u1.Function), old, &old);
             return orig;
         }
     }
     return NULL;
+}
+
+// Optional "par_desktop.txt" (or PXPAR_SCENE_DESKTOP) holding a virtual desktop's GUID: the game window is moved to that desktop as soon as it is
+// found, so a scene runs on a desktop the user is not looking at. Windows' public IVirtualDesktopManager moves only windows of the calling
+// process, which is why the loader inside the game does it. ole32 is loaded on demand (no new import), and the call runs on this file's own
+// thread in the multithreaded apartment, so it needs no message loop. A window that is recreated later is moved again.
+static GUID g_desktop;
+static int g_desktop_on;
+typedef struct DesktopManager DesktopManager;
+typedef struct DesktopManagerVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(DesktopManager*, const GUID*, void**);
+    ULONG (STDMETHODCALLTYPE *AddRef)(DesktopManager*);
+    ULONG (STDMETHODCALLTYPE *Release)(DesktopManager*);
+    HRESULT (STDMETHODCALLTYPE *IsWindowOnCurrentVirtualDesktop)(DesktopManager*, HWND, BOOL*);
+    HRESULT (STDMETHODCALLTYPE *GetWindowDesktopId)(DesktopManager*, HWND, GUID*);
+    HRESULT (STDMETHODCALLTYPE *MoveWindowToDesktop)(DesktopManager*, HWND, const GUID*);
+} DesktopManagerVtbl;
+struct DesktopManager { const DesktopManagerVtbl* v; };
+static const GUID clsid_desktop_manager = { 0xAA509086, 0x5CA9, 0x4C25, { 0x8F, 0x95, 0x58, 0x9D, 0x3C, 0x07, 0xB4, 0x8A } };
+static const GUID iid_desktop_manager = { 0xA5CD92FF, 0x29BE, 0x454C, { 0x8D, 0x04, 0xD8, 0x28, 0x79, 0xFB, 0x3F, 0x1B } };
+
+static int parse_guid(const char* s, GUID* g)
+{
+    unsigned a, b, c, d[8]; while (*s == ' ' || *s == '{') s++;
+    if (sscanf(s, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x", &a, &b, &c, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7]) != 11) return 0;
+    g->Data1 = a; g->Data2 = (unsigned short)b; g->Data3 = (unsigned short)c;
+    for (int i = 0; i < 8; i++) g->Data4[i] = (unsigned char)d[i];
+    return 1;
+}
+static void move_to_desktop(HWND window)
+{
+    static DesktopManager* vdm; static int tried;
+    if (!g_desktop_on) return;
+    if (!vdm && !tried) {
+        tried = 1;
+        typedef HRESULT (WINAPI *init_fn)(void*, DWORD);
+        typedef HRESULT (WINAPI *create_fn)(const GUID*, void*, DWORD, const GUID*, void**);
+        HMODULE ole = LoadLibraryA("ole32.dll");
+        init_fn co_init = ole ? (init_fn)GetProcAddress(ole, "CoInitializeEx") : NULL;
+        create_fn co_create = ole ? (create_fn)GetProcAddress(ole, "CoCreateInstance") : NULL;
+        HRESULT hr = E_FAIL;
+        if (co_init && co_create) { co_init(NULL, 0 /* COINIT_MULTITHREADED */); hr = co_create(&clsid_desktop_manager, NULL, CLSCTX_ALL, &iid_desktop_manager, (void**)&vdm); }
+        if (FAILED(hr)) { vdm = NULL; logf_("par/bg: virtual desktop manager unavailable (0x%08lX); the window stays on the current desktop", (unsigned long)hr); }
+    }
+    if (!vdm) return;
+    GUID now;
+    if (SUCCEEDED(vdm->v->GetWindowDesktopId(vdm, window, &now)) && !memcmp(&now, &g_desktop, sizeof(GUID))) return;
+    HRESULT hr = vdm->v->MoveWindowToDesktop(vdm, window, &g_desktop);
+    logf_("par/bg: game window %p %s (0x%08lX)", (void*)window, SUCCEEDED(hr) ? "moved to the chosen virtual desktop" : "could not be moved to the chosen virtual desktop", (unsigned long)hr);
 }
 
 typedef struct Find { DWORD pid; HWND best; LONG area; } Find;
@@ -211,6 +261,7 @@ static int attach_game_window(HWND window)
         logf_("par/bg: scene input queue hook %s",g_input_hook?"installed":"unavailable; window-message fallback active");
     }
     g_launch_activated=0;
+    move_to_desktop(window);
     if (g_background_launch && !game_in_front())SetWindowPos(window,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
     logf_("par/bg: game window %p subclassed (it keeps running while another program has the focus)",(void*)window);
     return 1;
@@ -272,7 +323,16 @@ void par_bg_start(const char* dir)
     g_on = 1;
     snprintf(p,sizeof(p),"%spar_frontlaunch.txt",dir);
     g_background_launch=GetFileAttributesA(p)==INVALID_FILE_ATTRIBUTES;
-    logf_("par/bg: scene launch placement: %s",g_background_launch?"behind other windows":"foreground");
+    {
+        char guid[64] = {0};
+        if (!GetEnvironmentVariableA("PXPAR_SCENE_DESKTOP", guid, sizeof(guid))) {
+            snprintf(p, sizeof(p), "%spar_desktop.txt", dir);
+            FILE* f = fopen(p, "r"); if (f) { if (!fgets(guid, sizeof(guid), f)) guid[0] = 0; fclose(f); }
+        }
+        g_desktop_on = guid[0] && parse_guid(guid, &g_desktop);
+        if (g_desktop_on) g_background_launch = 1;   // activating a window on another desktop would switch the user to it
+    }
+    logf_("par/bg: scene launch placement: %s%s",g_background_launch?"behind other windows":"foreground",g_desktop_on?", on another virtual desktop":"");
     // the fakes fall back to the real functions; set before the imports go live
     g_orig_active = GetActiveWindow; g_orig_fg = GetForegroundWindow; g_orig_focus = GetFocus;
     g_orig_show = ShowWindow; g_orig_setpos = SetWindowPos; g_orig_cursor = SetCursorPos;

@@ -29,7 +29,8 @@ extern void logf_(const char* fmt, ...);
 
 // The Borderlands 2 RVAs below; par_bl2_try_install also accepts Batman: Arkham City's core (g_builds): the same 2.8.4 source ("specialm2-pcpatch"),
 // built with another compiler.  Its stage is BL2's instruction for instruction, the slot constructor writes the same 0x19C-byte layout and the packet
-// function reads the packet and slot at the same offsets (docs/ARKHAM_CITY_AUDIT.md).
+// function reads the packet and slot at the same offsets (docs/ARKHAM_CITY_AUDIT.md).  Alice: Madness Returns' core ("special\Alice2") is City's
+// sibling: every hooked function matches City's apart from addresses (docs/ALICE_MADNESS_RETURNS_AUDIT.md).
 static unsigned RVA_STAGE = 0x24FDE0, RVA_SITE = 0x24FF92 /* call RVA_PKT inside the stage */, RVA_PKT = 0x24F5B0, RVA_CTOR = 0x0386B0;
 #define STEAL           9               // sub esp,40h ; movss xmm0,[esp+64h]
 #define HEAD_BYTES      0x58            // ctx parameter block
@@ -38,12 +39,16 @@ static unsigned RVA_STAGE = 0x24FDE0, RVA_SITE = 0x24FF92 /* call RVA_PKT inside
 #define SHADOW_BYTES    0x240
 #define XF_BYTES        56
 typedef struct Bl2Build {
-    const char* name; unsigned bytes, crc, stage, site, pkt, ctor, pkt_frame; int game, full;     // full: BL2's createFluid / own-fluid hooks too
+    const char* name; unsigned bytes, crc, stage, site, pkt, ctor, pkt_frame, createfluid; int game, full;     // full: BL2's createFluid / own-fluid hooks too
+    unsigned empty_jump, empty_yes, empty_no;   // the emptied-fluid crash (empty_fix_install): the packet-rows lookup's "no rows" jbe and its two exits
 } Bl2Build;
 static const Bl2Build g_builds[] = {
-    { "2.8.4.6 (Borderlands 2, 4,318,208 bytes)", 4318208, 0x986310DDu, 0x24FDE0, 0x24FF92, 0x24F5B0, 0x0386B0, 0xE52C, PC_GAME_BL2, 1 },
-    // Batman: Arkham City GOTY's own core (Binaries\Win32): collision, SPH and read-only createFluid diagnostics.
-    { "2.8.4.6 (Arkham City, 3,569,000 bytes)", 3569000, 0x0048B81Fu, 0x237070, 0x237222, 0x236850, 0x02AF60, 0xE524, PC_GAME_ARKHAM_CITY, 0 },
+    { "2.8.4.6 (Borderlands 2, 4,318,208 bytes)", 4318208, 0x986310DDu, 0x24FDE0, 0x24FF92, 0x24F5B0, 0x0386B0, 0xE52C, 0x119EB0, PC_GAME_BL2, 1, 0x20CA9E, 0x20CBC0, 0x20CC23 },
+    // Batman: Arkham City GOTY's own core (Binaries\Win32): collision, SPH and optional unified fluids.
+    { "2.8.4.6 (Arkham City, 3,569,000 bytes)", 3569000, 0x0048B81Fu, 0x237070, 0x237222, 0x236850, 0x02AF60, 0xE524, 0x1012B0, PC_GAME_ARKHAM_CITY, 0, 0x21CE0E, 0x21CF30, 0x21CF93 },
+    // Alice: Madness Returns' own core (Binaries\Win32): what City gets apart from City's extras (scene diagnostic, cloth budget, dense-SPH approximation).
+    // Mapped from the files only; simulator hashes and an in-game run are pending.
+    { "2.8.4.4 (Alice: Madness Returns, 3,567,104 bytes)", 3567104, 0xC5BC4653u, 0x235580, 0x235732, 0x234D60, 0x0377E0, 0xE524, 0x10D060, PC_GAME_ALICE, 0, 0x1FB7BE, 0x1FB8E0, 0x1FB943 },
 };
 #define MAX_WORKERS     31
 #define PKT_CELL        0x30            // packet+0x30 -> cell record {s16 x,y,z; u16 count @+6; u16 first @+8}
@@ -454,14 +459,16 @@ static void __stdcall hook_stage(void* ctx, void* a2, void* a3, void* a4, void* 
 }
 
 // ------------------------------------------------------------------------------------------------ diagnostics: log fluid creation
-// NpScene::createFluid (119EB0, thiscall, one stack arg = NxFluidDesc*).  Logs what the game asks for; with the opt-in own-fluid
-// preview armed (par_bl2_ownfluid.cpp, PXPAR_BL2_OWNFLUID=1) a fluid created in Mode 3 may be UnhobbleX's instead of the core's.
-#define RVA_CREATEFLUID 0x119EB0
+// NpScene::createFluid (BL2 119EB0, the other builds' in g_builds; thiscall, one stack arg = NxFluidDesc*).  Logs what the game asks for; with the
+// opt-in own-fluid preview armed (Borderlands 2 or Arkham City) a fluid created in Mode 3 may be UnhobbleX's instead of the core's.
 typedef void* (__fastcall *cf_fn)(void* scene, void* edx, void* desc);
 static cf_fn g_cf;
-static int g_cf_bl2;
+static int g_cf_ownfluid;
+extern int par_city_ownfluid_install(unsigned char* core);
+extern int par_alice_ownfluid_install(unsigned char* core);
 extern int par_bl2_ownfluid_install(unsigned char* core);
 extern void* par_bl2_ownfluid_create(void* scene, void* desc, cf_fn native_create);
+extern void par_bl2_ownfluid_core_made(void* scene, void* desc, void* fluid);   // a fluid the core made for the game: counted for the control panel
 static void* __fastcall hook_createfluid(void* scene, void* edx, void* desc)
 {
     const unsigned char* d = (const unsigned char*)desc;
@@ -470,8 +477,8 @@ static void* __fastcall hook_createfluid(void* scene, void* edx, void* desc)
           *(const unsigned*)(d + 0x40), *(const unsigned*)(d + 0xB4), *(const unsigned*)(d + 0x13C), *(const float*)(d + 0x48), *(const float*)(d + 0x50),
           *(const unsigned*)(d + 0x5C), *(const unsigned*)(d + 0xB8), *(const float*)(d + 0x60), *(const float*)(d + 0x64), *(const float*)(d + 0x54), *(const float*)(d + 0x58));
     par_ctl_fluid(*(const unsigned*)(d + 0xB4), *(const unsigned*)(d + 0x13C));
-    void* r = g_cf_bl2 ? par_bl2_ownfluid_create(scene, desc, g_cf) : NULL;
-    if (!r) r = g_cf(scene, edx, desc);
+    void* r = g_cf_ownfluid ? par_bl2_ownfluid_create(scene, desc, g_cf) : NULL;
+    if (!r) { r = g_cf(scene, edx, desc); if (g_cf_ownfluid) par_bl2_ownfluid_core_made(scene, desc, r); }
     logf_("par/bl2: createFluid -> %p (%s)", r, r ? "ok" : "FAILED");
     return r;
 }
@@ -531,16 +538,59 @@ static unsigned crc32_file(const char* path)
 
 extern void par_bl2_sph_install(unsigned char* base, int stats, int game);
 extern void par_bl2_sph_report(void);
+extern void par_bl2_integ_install(unsigned char* base, int game);
+extern void par_bl2_integ_report(void);
+extern void par_bl2_dense_install(unsigned char* base, int game);
+extern void par_bl2_dense_report(void);
+extern void par_bl2_pair_install(unsigned char* base, int game);
+extern void par_bl2_sptab_install(unsigned char* base, int game);
+extern void par_bl2_sptab_report(void);
 extern void par_city_cloth_budget_install(unsigned char* base);
 
 void par_bl2_report(void)
 {
     if (!g_installed) return;
     par_bl2_sph_report();
+    par_bl2_integ_report();
+    par_bl2_dense_report();
+    par_bl2_sptab_report();
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
     if (g_calls_par || g_calls_ser || g_calls_busy)
         logf_("par/bl2: calls parallel %ld, serial %ld, busy-fallback %ld, queue mismatches %ld, avg parallel call %.3f ms", g_calls_par, g_calls_ser, g_calls_busy, g_calls_mismatch,
               g_calls_par ? 1000.0 * (double)g_t_par / (double)f.QuadPart / g_calls_par : 0.0);
+}
+
+// Bug fix, on in Exact and Relaxed (Off keeps the game's behaviour): the crash after a fluid near a force field is emptied with removeAllParticles.
+// At the end of the next step the core still has that (field, particle packet) pair and asks a lookup for the packet's rows. The packet has none
+// now, and the lookup's "no rows" branch returns true without writing the first row or the count, so the caller loops over stack garbage
+// (a write to null+8, reads past the particles or heap corruption). Only with one substep in the frame: a second substep renews the pairs first,
+// which is why the games are safe at 30 fps and crash more often above it. Reproduced on the stock cores with minisim/empty_fluid_test.cpp;
+// docs/ALICE_MADNESS_RETURNS_AUDIT.md. Credit: Wemino's MadnessPatch (github.com/Wemino/MadnessPatch, GPL-2.0) found this crash in Alice and
+// avoids it in the game's code; it pointed us here. This fix is our own, in the core, and contains none of its code. The fix sends that branch to the lookup's own "nothing here" exit (count 0, returns false). Every
+// particle is the same as stock wherever stock does not crash. The jump goes to a stub that reads the live mode, so Off stays stock.
+// PXPAR_EMPTYFIX=0 or par_noemptyfix.txt next to the loader leaves it out.
+static void empty_fix_install(unsigned char* base, const Bl2Build* bd)
+{
+    unsigned char* j = base + bd->empty_jump;
+    char p[MAX_PATH * 2]; snprintf(p, sizeof(p), "%spar_noemptyfix.txt", g_ctl->dir);
+    if (!env_int("PXPAR_EMPTYFIX", 1) || GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) { logf_("par/bl2: emptied-fluid crash fix off (PXPAR_EMPTYFIX=0 / par_noemptyfix.txt)"); return; }
+    static const unsigned char no_exit[] = { 0xC7, 0x46, 0x18, 0, 0, 0, 0, 0xC7, 0x46, 0x1C, 0, 0, 0, 0, 0x32, 0xC0 };   // [esi+18h]=0, [esi+1Ch]=0, al=0
+    if (j[0] != 0x0F || j[1] != 0x86 || j + 6 + *(int*)(j + 2) != base + bd->empty_yes || base[bd->empty_yes] != 0xB0 || base[bd->empty_yes + 1] != 0x01 ||
+        memcmp(base + bd->empty_no, no_exit, sizeof(no_exit))) { logf_("par/bl2: emptied-fluid crash fix: code not as expected - off"); return; }
+    unsigned char* st = (unsigned char*)VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!st) { logf_("par/bl2: emptied-fluid crash fix: no stub memory - off"); return; }
+    unsigned char* q = st;                                                  // eax (the zero row count) and the flags are dead on both exits
+    *q++ = 0xA1; *(volatile int**)q = &g_ctl->enabled; q += 4;              // mov eax,[&g_ctl->enabled]
+    *q++ = 0x85; *q++ = 0xC0;                                               // test eax,eax
+    *q++ = 0x0F; *q++ = 0x84; *(int*)q = (int)((base + bd->empty_yes) - (q + 4)); q += 4;   // jz: Off, the stock branch
+    *q++ = 0xE9; *(int*)q = (int)((base + bd->empty_no) - (q + 4)); q += 4;                // jmp: the "nothing here" exit
+    FlushInstructionCache(GetCurrentProcess(), st, 32);
+    DWORD old;
+    if (!VirtualProtect(j, 8, PAGE_EXECUTE_READWRITE, &old)) { VirtualFree(st, 0, MEM_RELEASE); logf_("par/bl2: emptied-fluid crash fix: cannot protect the lookup - off"); return; }
+    *(volatile int*)(j + 2) = (int)(st - (j + 6));                         // the rel32 is 4-byte aligned on all three cores: one store
+    VirtualProtect(j, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), j, 8);
+    logf_("par/bl2: emptied-fluid crash fix installed (core+0x%X; follows the mode, Off = stock)", bd->empty_jump);
 }
 
 // Returns 1 if `core` is the Borderlands 2 PhysXCore (hook installed or not), 0 if it is something else.
@@ -572,6 +622,7 @@ int par_bl2_try_install(HMODULE core, int stats, int skip)
     g_base = base;
     g_pkt = (pkt_fn)(base + RVA_PKT);
     g_ctor = (ctor_fn)(base + RVA_CTOR);
+    empty_fix_install(base, bd);
 
     unsigned char* tramp = (unsigned char*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     memcpy(tramp, base + RVA_STAGE, STEAL);
@@ -591,10 +642,10 @@ int par_bl2_try_install(HMODULE core, int stats, int skip)
     VirtualProtect(tgt, 16, old, &old);
     FlushInstructionCache(GetCurrentProcess(), tgt, 16);
 
-    {                                                                       // read-only diagnostics; own-fluid preview remains BL2-only
+    {                                                                       // Shared createFluid entry for BL2, City and Alice.
         static const unsigned char sig_bl2[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x81, 0xEC, 0x84, 0x01, 0x00, 0x00 };
-        static const unsigned char sig_city[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x81, 0xEC, 0x4C, 0x01, 0x00, 0x00 };
-        unsigned cf_rva = bd->full ? RVA_CREATEFLUID : 0x1012B0;
+        static const unsigned char sig_city[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x81, 0xEC, 0x4C, 0x01, 0x00, 0x00 };   // City and Alice
+        unsigned cf_rva = bd->createfluid;
         const unsigned char* sig_cf = bd->full ? sig_bl2 : sig_city;
         if (memcmp(base + cf_rva, sig_cf, sizeof(sig_bl2))) logf_("par/bl2: createFluid signature mismatch - fluid logging off");
         else {
@@ -608,11 +659,13 @@ int par_bl2_try_install(HMODULE core, int stats, int skip)
                 memcpy(ct, cg, 6);                                          // push ebp ; mov ebp,esp ; and esp,-8
                 ct[6] = 0xE9; *(int*)(ct + 7) = (int)((cg + 6) - (ct + 11));
                 g_cf = (cf_fn)ct;
-                g_cf_bl2 = bd->full;
+                g_cf_ownfluid = bd->full || bd->game == PC_GAME_ARKHAM_CITY || bd->game == PC_GAME_ALICE;
                 cg[0] = 0xE9; *(int*)(cg + 1) = (int)((unsigned char*)hook_createfluid - (cg + 5)); cg[5] = 0x90;
                 if (!VirtualProtect(cg, 8, old, &old)) logf_("par/bl2: could not restore createFluid entry protection");
                 FlushInstructionCache(GetCurrentProcess(), cg, 8);
                 if (bd->full) par_bl2_ownfluid_install(base);
+                else if (bd->game == PC_GAME_ARKHAM_CITY) par_city_ownfluid_install(base);
+                else if (bd->game == PC_GAME_ALICE) par_alice_ownfluid_install(base);
             }
         }
     }
@@ -621,6 +674,10 @@ int par_bl2_try_install(HMODULE core, int stats, int skip)
     g_installed = 1; par_ctl_set_game(bd->game);
     g_ctl->workload_stats_version = 1;
     par_bl2_sph_install(base, stats, bd->game);                             // SPH density/force passes (par_bl2_sph.c)
+    par_bl2_integ_install(base, bd->game);                                  // threaded integration of non-interacting fluids, Alice and City: opt-in, measured slower (par_bl2_integ.c)
+    par_bl2_pair_install(base, bd->game);                                   // exact split of the block-pair helper's buckets, Alice (par_bl2_dense.c)
+    par_bl2_dense_install(base, bd->game);                                  // exact split of a dense SPH cell's pairs, Alice and City (par_bl2_dense.c)
+    par_bl2_sptab_install(base, bd->game);                                  // exact reuse of the dense path's spatial tables, Alice (par_bl2_sptab.c)
     if (bd->game == PC_GAME_ARKHAM_CITY) par_city_cloth_budget_install(base);
     logf_("par/bl2: hook installed in core %s (stage core+0x%X, packet core+0x%X), %s, %d threads total, serial below %d us predicted, task floor %d us, forced split above %d particles",
           bd->name, RVA_STAGE, RVA_PKT, g_ctl->enabled ? "ENABLED" : "dormant", g_ctl->threads, g_ctl->min_us, g_ctl->target_us, g_ctl->split_min);

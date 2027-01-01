@@ -79,35 +79,44 @@ static void dx_finish(void)
     if (f.dev10) ID3D10Device_Release(f.dev10);
 }
 
-// Finds the swap chain's device and its back buffer 0, and reads the buffer's size, format and sample count.  Direct3D 10 is asked first: on current Windows a
-// Direct3D 10 device also answers as a Direct3D 11 device (seen with fpstest -Mode d3d10: the card drawn through that path never reached the back buffer), while a
-// Direct3D 11 device does not answer as a Direct3D 10 one.
+// Asks the swap chain for its device as one API and, if it is one, for back buffer 0 and its size, format and sample count.
+// Returns 0 when that worked, 1 when the device does not answer as this API, -1 when a call failed (try again next frame).
+static int dx_try10(IDXGISwapChain* sc, DxBuf* b)
+{
+    DxFrame* f = &g_dx; D3D10_TEXTURE2D_DESC d;
+    if (FAILED(IDXGISwapChain_GetDevice(sc, &IID_Dev10, (void**)&f->dev10)) || !f->dev10) { f->dev10 = NULL; return 1; }
+    f->api = 10;
+    if (FAILED(IDXGISwapChain_GetBuffer(sc, 0, &IID_Tex10, (void**)&f->bb10)) || !f->bb10) { f->bb10 = NULL; return -1; }
+    ID3D10Texture2D_GetDesc(f->bb10, &d);
+    b->w = d.Width; b->h = d.Height; b->samples = d.SampleDesc.Count; b->fmt = d.Format;
+    return 0;
+}
+static int dx_try11(IDXGISwapChain* sc, DxBuf* b)
+{
+    DxFrame* f = &g_dx; D3D11_TEXTURE2D_DESC d;
+    if (FAILED(IDXGISwapChain_GetDevice(sc, &IID_Dev11, (void**)&f->dev11)) || !f->dev11) { f->dev11 = NULL; return 1; }
+    f->api = 11;
+    if (FAILED(IDXGISwapChain_GetBuffer(sc, 0, &IID_Tex11, (void**)&f->bb11)) || !f->bb11) { f->bb11 = NULL; return -1; }
+    ID3D11Texture2D_GetDesc(f->bb11, &d);
+    b->w = d.Width; b->h = d.Height; b->samples = d.SampleDesc.Count; b->fmt = d.Format;
+    return 0;
+}
+
+// Finds the swap chain's device and its back buffer 0.  Which API is asked first matters: a Direct3D 10 device also answers as a Direct3D 11 device (fpstest -Mode d3d10),
+// and Metro: Last Light's Direct3D 11 device also answers as a Direct3D 10 one (Windows 10 19045, AMD); either way a card written through the other API never reaches the
+// back buffer.  A process can only have a real Direct3D 10 device when d3d10.dll or d3d10_1.dll is loaded, so Direct3D 10 goes first only then.  Decided once
+// (GetModuleHandle takes the loader lock, and this runs every frame).
 // Returns 0 when that worked, -1 when a call failed (try again next frame), -2 when this swap chain cannot take the card at all (*why says why).
 static int dx_acquire(IDXGISwapChain* sc, DxBuf* b, const char** why)
 {
-    DxFrame* f = &g_dx; HRESULT hr;
-    hr = IDXGISwapChain_GetDevice(sc, &IID_Dev10, (void**)&f->dev10);
-    if (SUCCEEDED(hr) && f->dev10) {
-        D3D10_TEXTURE2D_DESC d;
-        f->api = 10;
-        hr = IDXGISwapChain_GetBuffer(sc, 0, &IID_Tex10, (void**)&f->bb10);
-        if (FAILED(hr) || !f->bb10) { f->bb10 = NULL; return -1; }
-        ID3D10Texture2D_GetDesc(f->bb10, &d);
-        b->w = d.Width; b->h = d.Height; b->samples = d.SampleDesc.Count; b->fmt = d.Format;
-        return 0;
+    static int prefer10 = -1; int r;
+    if (prefer10 < 0) {
+        prefer10 = GetModuleHandleA("d3d10.dll") != NULL || GetModuleHandleA("d3d10_1.dll") != NULL;
+        logf_("par/overlay: %s", prefer10 ? "d3d10 is loaded - Direct3D 10 is asked first" : "no d3d10 loaded - Direct3D 11 is asked first");
     }
-    f->dev10 = NULL;
-    hr = IDXGISwapChain_GetDevice(sc, &IID_Dev11, (void**)&f->dev11);
-    if (SUCCEEDED(hr) && f->dev11) {
-        D3D11_TEXTURE2D_DESC d;
-        f->api = 11;
-        hr = IDXGISwapChain_GetBuffer(sc, 0, &IID_Tex11, (void**)&f->bb11);
-        if (FAILED(hr) || !f->bb11) { f->bb11 = NULL; return -1; }
-        ID3D11Texture2D_GetDesc(f->bb11, &d);
-        b->w = d.Width; b->h = d.Height; b->samples = d.SampleDesc.Count; b->fmt = d.Format;
-        return 0;
-    }
-    f->dev11 = NULL;
+    if (prefer10 && (r = dx_try10(sc, b)) != 1) return r;
+    if ((r = dx_try11(sc, b)) != 1) return r;
+    if (!prefer10 && (r = dx_try10(sc, b)) != 1) return r;
     *why = "the swap chain's device is neither a Direct3D 11 nor a Direct3D 10 device";
     return -2;
 }

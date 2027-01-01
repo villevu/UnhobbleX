@@ -66,7 +66,12 @@ typedef struct OvlInfo {
     double cpu_top;                 // 0..1, load of the busiest logical processor (one thread flat out shows here, not in cpu_total)
     double game_cores;              // logical processors' worth of CPU time the game uses (cpu_game x their number)
     OvlKeys keys;                   // the mode bar names the mode keys (all "": it points to the panel's settings)
+    int fx_who;                     // who simulates the game's particle effects, named by the third row's first label: 0 not said (the engine's name, as ever),
+                                    // OVL_FX_UNIFIED UnhobbleX's unified core, OVL_FX_PHYSX PhysX although the unified core is on (the engine's name in amber)
+    double fx_ms;                   // the unified core's milliseconds per frame on the game's thread, < 0 unknown; with fx_who set the row's share is physx_ms + fx_ms
 } OvlInfo;
+#define OVL_FX_UNIFIED 1
+#define OVL_FX_PHYSX   2
 
 // Options of par_overlay.txt / PXPAR_OVERLAY.  Words: simple|1, off|0, full|2, pos=tl|tm|tr|ml|mr|bl|bm|br|center (a place on the screen, see OVL_POS_* below),
 // x=0..100 and y=0..100 (any place: percent of the way from the left / top edge to the right / bottom edge, decimals allowed; they refine pos=),
@@ -144,6 +149,7 @@ int ovl_convert_card(unsigned* dst, const unsigned* src, int w, int h, int kind)
 #define OVL_LINE_FEATURE 0          // what the mode does (bullet, bright)
 #define OVL_LINE_KEY     1          // a control (under a "CONTROLS" rule, in the mode's colour)
 #define OVL_LINE_NOTE    2          // a remark (grey)
+#define OVL_LINE_WARN    3          // a feature line that wants a look (bullet and text in amber)
 typedef struct OvlPopup {
     int game;                       // OVL_GAME_*
     int level;                      // -1 no hook, 0 Off, 1 Exact, 2 Enhanced, 3 Pro Max, 4 NVIDIA GPU PhysX (par_ctl_mode_level)
@@ -154,7 +160,16 @@ typedef struct OvlPopup {
     int budget_bench;
     int keys_disabled;              // par_nokeys.txt: no in-game keys to point to
     OvlKeys keys;                   // listed under CONTROLS (all "": a line pointing to the panel's settings)
+    // The unified core (UnhobbleX's own fluid), for the games that have it: one line in UnhobbleX+ and Max says who simulates the particle effects now.
+    int fx_state;                   // OVL_FXS_* bits (ParCtl.ownfx_state); without OVL_FXS_ARMED there is no line and the fields below are not read
+    unsigned fx_ours_n, fx_ours;    // effects the unified core simulates, and their particles
+    unsigned fx_physx_n, fx_physx;  // effects PhysX simulates that the unified core would take, and their particles
+    int fx_kept;                    // some of those stay with PhysX until the game creates them again (created in another mode, or with the unified core off)
 } OvlPopup;
+#define OVL_FXS_ARMED   1          // the PC_OWNFX_* bits of par_ctl.h (par_overlay_gfx.c checks they agree)
+#define OVL_FXS_STOPPED 2
+#define OVL_FXS_WANTED  4
+#define OVL_FXS_ACTIVE  8
 typedef struct OvlLine { char text[OVL_POPUP_COLS + 1]; int kind; } OvlLine;
 int ovl_popup_lines(const OvlPopup* p, OvlLine* out, int max);     // the popup's lines for that game and mode; returns how many (at most max)
 int ovl_level(const OvlInfo* in);                                  // the mode an OvlInfo shows, as OvlPopup.level
@@ -177,7 +192,16 @@ unsigned ovl_detail_elapsed(float reveal, int open);
 #define OVL_STEP_PAR   1            // ParCtl.hist flags (PC_FLAG_*): the step ran in parallel
 #define OVL_STEP_SMALL 2            // too little work, ran serially
 #define OVL_STEP_OFF   3            // hook off: the original serial code
+#define OVL_STEP_UNIFIED 4          // not a PhysX step: one of the unified core's (ParCtl.ownfx_steps)
 #define OVL_FULL_STEPS 256          // most steps the chart shows (one bar per designed pixel)
+// The step chart's two sources, both rings written by the loader: PhysX's hooked steps (word: the OVL_STEP_* flag) and the unified core's (word: how many PhysX steps
+// there had been when the step landed, which is what puts the two in order).  The layout of ParHist and ParOwnStep (par_ctl.h; par_overlay_gfx.c checks).
+typedef struct OvlStep { float ms; unsigned word; } OvlStep;
+// Writes the newest steps of both, oldest first, as the chart takes them (ms and OVL_STEP_* flags) and returns how many, at most max; nothing older than a step a ring
+// has lost (x_total above x_n) is given, since its place among the other ring's steps is unknown.  The control panel has the same in C# (Modes.cs OwnFx.MergeSteps).  x_total: steps ever written to
+// that ring, x_size: its length, x_n: how many of its newest entries may be read (the caller leaves out the slots being written).  unified may be NULL with unified_n 0.
+int ovl_merge_steps(const OvlStep* physx, unsigned physx_total, unsigned physx_size, int physx_n,
+                    const OvlStep* unified, unsigned unified_total, unsigned unified_size, int unified_n, float* ms, unsigned char* fl, int max);
 #define OVL_FULL_CPUS  64           // most logical processors the loader samples (one processor group); when bars would be narrower than 2 pixels, neighbours share one
 
 // The strip's smoothed state.  Zero it to start; ovl_haul_step advances it by dt seconds of real time.
@@ -204,7 +228,6 @@ typedef struct OvlFull {
     const float* step_ms; const unsigned char* step_flags; int step_n;   // the last physics steps, oldest first (OVL_STEP_*)
     const OvlHaul* haul;            // NULL: the strip shows nothing moving
     int threads;                    // stickmen wanted (1 when the hook is off)
-    int workers;                    // of them, the threads that took part in the recent steps (the rest hold the rope without pulling); 0 = all of them
     double load_ms;                 // as for ovl_haul_step (the caption names the cargo)
     const OvlSceneStat* scene; int scene_n;   // optional SCENE block under the step chart (the mini-game fills it from its physics state); NULL / 0: no block, the card is as before
     double step_hz;                 // the step rate the chart's dashed budget line stands for (the mini-game's changes with its load); 0 = 60

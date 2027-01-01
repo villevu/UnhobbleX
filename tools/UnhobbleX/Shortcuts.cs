@@ -28,12 +28,13 @@ namespace UnhobbleX
                 finally {if(File.Exists(temp))File.Delete(temp);}
             }
         }
-        // Every game with UnhobbleX set up gets the current copy; best effort, a game folder that can't be written keeps the keys it had.
+        // Every game with UnhobbleX set up gets the current copy next to its loader (LoaderDir: Alice's is in PhysXLocal); best effort, a game folder
+        // that can't be written keeps the keys it had.
         internal static void SyncGames(System.Collections.Generic.IEnumerable<GameInfo> games) {
-            if(games==null || PathOverride!=null)return;   // a test's scratch shortcuts never reach real game folders
+            if(games==null || PathOverride!=null || DataFolder.GamesReadOnly)return;   // a test's scratch shortcuts never reach real game folders
             foreach(var g in games)
                 if(g!=null && g.Dir!=null && (g.State==LoaderState.Current || g.State==LoaderState.Outdated))
-                    try {CopyTo(g.Dir);} catch(IOException) {} catch(UnauthorizedAccessException) {}
+                    try {CopyTo(g.LoaderDir);} catch(IOException) {} catch(UnauthorizedAccessException) {}
             if(MiniGamePackage.Included)try {CopyTo(MiniGamePackage.BuildDir);} catch(IOException) {} catch(UnauthorizedAccessException) {}
         }
         internal static readonly string[] Names={"Previous mode","Next mode","Show / hide overlay","Simple / full overlay","Toggle Original PhysX / UnhobbleX","Move overlay","Reserved","Take off / rise (hold)","Descend","Speed boost","Cancel flight","Forward","Backward","Left","Right"};
@@ -86,6 +87,29 @@ namespace UnhobbleX
             string key=((Keys)(v&255)).ToString();
             if(key=="ControlKey")key="Ctrl";else if(key=="ShiftKey")key="Shift";else if(key=="Menu")key="Alt";
             return ((v&0x200)!=0?"Ctrl+":"")+((v&0x100)!=0?"Alt+":"")+((v&0x400)!=0?"Shift+":"")+key;
+        }
+    }
+
+    // The experimental unified physics core (the shared fluid backend, loader/ux_fluid_host.inl): off unless the panel's checkbox is on.
+    // The panel keeps the choice in its settings and shows it to each set-up game as a small file next to the loader, which the
+    // loader looks for at most twice a second while the game runs. No file means off. Remove on the Games page deletes it with the loader.
+    internal static class OwnEffectsSwitch
+    {
+        internal const string GameCopyName="unhobblex_own_effects.txt";
+        static int state=-1;   // -1: the panel's setting is not loaded (previews, tests): game folders are left alone
+        internal static void Set(bool on) {System.Threading.Interlocked.Exchange(ref state,on?1:0);}
+        internal static void CopyTo(string folder) {
+            int now=System.Threading.Interlocked.CompareExchange(ref state,0,0);
+            if(now<0 || string.IsNullOrEmpty(folder) || !Directory.Exists(folder))return;
+            string target=Path.Combine(folder,GameCopyName);
+            if(now==0){if(File.Exists(target))File.Delete(target);}
+            else if(!File.Exists(target))File.WriteAllText(target,"UnhobbleX own effects 1\n",Encoding.ASCII);
+        }
+        internal static void SyncGames(System.Collections.Generic.IEnumerable<GameInfo> games) {
+            if(games==null || DataFolder.GamesReadOnly)return;
+            foreach(var g in games)
+                if(g!=null && g.Dir!=null && (g.State==LoaderState.Current || g.State==LoaderState.Outdated))
+                    try {CopyTo(g.LoaderDir);} catch(IOException) {} catch(UnauthorizedAccessException) {}
         }
     }
 
